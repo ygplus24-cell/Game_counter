@@ -1,0 +1,440 @@
+package com.pluszone.gamecounter;
+
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.graphics.Color;
+import android.graphics.PixelFormat;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.Settings;
+import android.text.InputType;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+public class BubbleController {
+    private static BubbleController instance;
+    private final Context ctx;
+    private final WindowManager wm;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+
+    private View fabView;
+    private View panelView;
+    private WindowManager.LayoutParams fabParams;
+    private boolean shown = false;
+    private boolean panelOpen = false;
+    private JSONArray stations = new JSONArray();
+    private long snapshotAt = System.currentTimeMillis();
+
+    private final Runnable tickRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (panelOpen && panelView != null) {
+                rebuildPanelContent();
+                handler.postDelayed(this, 1000);
+            }
+        }
+    };
+
+    private BubbleController(Context context) {
+        this.ctx = context.getApplicationContext();
+        this.wm = (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
+    }
+
+    public static synchronized BubbleController getInstance(Context context) {
+        if (instance == null) {
+            instance = new BubbleController(context);
+        }
+        return instance;
+    }
+
+    public boolean isShown() {
+        return shown;
+    }
+
+    private int dp(int v) {
+        return Math.round(v * ctx.getResources().getDisplayMetrics().density);
+    }
+
+    private int overlayType() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            return WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY;
+        }
+        return WindowManager.LayoutParams.TYPE_PHONE;
+    }
+
+    public void show(String dataJson) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(ctx)) return;
+        parseData(dataJson);
+        if (shown) {
+            refreshFab();
+            if (panelOpen) rebuildPanelContent();
+            return;
+        }
+
+        SharedPreferences sp = ctx.getSharedPreferences("pz_bubble_pos", Context.MODE_PRIVATE);
+        int x = sp.getInt("x", dp(8));
+        int y = sp.getInt("y", dp(180));
+
+        fabParams = new WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                overlayType(),
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                PixelFormat.TRANSLUCENT
+        );
+        fabParams.gravity = Gravity.TOP | Gravity.START;
+        fabParams.x = x;
+        fabParams.y = y;
+
+        fabView = buildFabView();
+        wm.addView(fabView, fabParams);
+        shown = true;
+    }
+
+    public void update(String dataJson) {
+        parseData(dataJson);
+        if (!shown) return;
+        refreshFab();
+        if (panelOpen) rebuildPanelContent();
+    }
+
+    public void hide() {
+        closePanel();
+        if (shown && fabView != null) {
+            try { wm.removeView(fabView); } catch (Exception ignored) {}
+            fabView = null;
+        }
+        shown = false;
+    }
+
+    private void parseData(String json) {
+        try {
+            stations = new JSONArray(json);
+            snapshotAt = System.currentTimeMillis();
+        } catch (Exception ignored) {}
+    }
+
+    private View buildFabView() {
+        FrameLayout root = new FrameLayout(ctx);
+        int sz = dp(56);
+
+        TextView btn = new TextView(ctx);
+        btn.setText("+");
+        btn.setTextColor(Color.WHITE);
+        btn.setTextSize(26);
+        btn.setGravity(Gravity.CENTER);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.OVAL);
+        bg.setColor(Color.parseColor("#2E9E5B"));
+        bg.setStroke(dp(2), Color.WHITE);
+        btn.setBackground(bg);
+
+        FrameLayout.LayoutParams btnLp = new FrameLayout.LayoutParams(sz, sz);
+        btnLp.setMargins(dp(4), dp(4), dp(4), dp(4));
+        root.addView(btn, btnLp);
+
+        TextView badge = new TextView(ctx);
+        badge.setTag("badge");
+        badge.setTextColor(Color.WHITE);
+        badge.setTextSize(11);
+        badge.setGravity(Gravity.CENTER);
+        GradientDrawable bBg = new GradientDrawable();
+        bBg.setShape(GradientDrawable.OVAL);
+        bBg.setColor(Color.parseColor("#D9433B"));
+        bBg.setStroke(dp(2), Color.WHITE);
+        badge.setBackground(bBg);
+        FrameLayout.LayoutParams badgeLp = new FrameLayout.LayoutParams(dp(22), dp(22), Gravity.TOP | Gravity.END);
+        root.addView(badge, badgeLp);
+
+        root.setOnTouchListener(new View.OnTouchListener() {
+            int startX, startY;
+            float touchX, touchY;
+            boolean moved;
+
+            @Override
+            public boolean onTouch(View v, MotionEvent e) {
+                switch (e.getAction()) {
+                    case MotionEvent.ACTION_DOWN:
+                        startX = fabParams.x;
+                        startY = fabParams.y;
+                        touchX = e.getRawX();
+                        touchY = e.getRawY();
+                        moved = false;
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        int dx = Math.round(e.getRawX() - touchX);
+                        int dy = Math.round(e.getRawY() - touchY);
+                        if (Math.hypot(dx, dy) > dp(10)) moved = true;
+                        fabParams.x = Math.max(0, startX + dx);
+                        fabParams.y = Math.max(dp(24), startY + dy);
+                        wm.updateViewLayout(fabView, fabParams);
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                        if (!moved) {
+                            togglePanel();
+                        } else {
+                            ctx.getSharedPreferences("pz_bubble_pos", Context.MODE_PRIVATE)
+                                    .edit().putInt("x", fabParams.x).putInt("y", fabParams.y).apply();
+                        }
+                        return true;
+                }
+                return false;
+            }
+        });
+
+        updateBadgeView(badge);
+        return root;
+    }
+
+    private void refreshFab() {
+        if (fabView == null) return;
+        TextView badge = fabView.findViewWithTag("badge");
+        if (badge != null) updateBadgeView(badge);
+    }
+
+    private void updateBadgeView(TextView badge) {
+        int alarms = 0;
+        for (int i = 0; i < stations.length(); i++) {
+            JSONObject st = stations.optJSONObject(i);
+            if (st != null && st.optBoolean("alarm", false)) alarms++;
+        }
+        if (alarms > 0) {
+            badge.setVisibility(View.VISIBLE);
+            badge.setText(String.valueOf(alarms));
+        } else {
+            badge.setVisibility(View.GONE);
+        }
+    }
+
+    private void togglePanel() {
+        if (panelOpen) closePanel();
+        else openPanel();
+    }
+
+    private void openPanel() {
+        if (panelOpen) return;
+        panelOpen = true;
+        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                dp(340),
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                overlayType(),
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                PixelFormat.TRANSLUCENT
+        );
+        lp.gravity = Gravity.CENTER;
+        panelView = buildPanelContainer();
+        rebuildPanelContent();
+        wm.addView(panelView, lp);
+        handler.postDelayed(tickRunnable, 1000);
+    }
+
+    private void closePanel() {
+        panelOpen = false;
+        handler.removeCallbacks(tickRunnable);
+        if (panelView != null) {
+            try { wm.removeView(panelView); } catch (Exception ignored) {}
+            panelView = null;
+        }
+    }
+
+    private View buildPanelContainer() {
+        LinearLayout box = new LinearLayout(ctx);
+        box.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(16));
+        bg.setColor(Color.WHITE);
+        bg.setStroke(dp(1), Color.parseColor("#C6E6D1"));
+        box.setBackground(bg);
+        box.setPadding(dp(10), dp(10), dp(10), dp(10));
+        return box;
+    }
+
+    private void rebuildPanelContent() {
+        if (!(panelView instanceof LinearLayout)) return;
+        LinearLayout root = (LinearLayout) panelView;
+        root.removeAllViews();
+
+        LinearLayout header = new LinearLayout(ctx);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        TextView title = new TextView(ctx);
+        title.setText("Quick Add");
+        title.setTextSize(14);
+        title.setTextColor(Color.parseColor("#1F7A44"));
+        header.addView(title, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        root.addView(header);
+
+        ScrollView sv = new ScrollView(ctx);
+        LinearLayout list = new LinearLayout(ctx);
+        list.setOrientation(LinearLayout.VERTICAL);
+        long nowDelta = Math.max(0, System.currentTimeMillis() - snapshotAt);
+
+        for (int i = 0; i < stations.length(); i++) {
+            JSONObject st = stations.optJSONObject(i);
+            if (st == null) continue;
+            String stId = st.optString("id");
+            String actId = st.optString("actId");
+            String kind = st.optString("kind", "game");
+            boolean alarm = st.optBoolean("alarm", false);
+            boolean blocked = st.optBoolean("blocked", false);
+
+            LinearLayout row = new LinearLayout(ctx);
+            row.setOrientation(LinearLayout.VERTICAL);
+            row.setPadding(dp(8), dp(8), dp(8), dp(8));
+            GradientDrawable rbg = new GradientDrawable();
+            rbg.setCornerRadius(dp(10));
+            rbg.setColor(Color.parseColor(alarm ? "#FBDAD7" : "#F6FBF7"));
+            rbg.setStroke(dp(1), Color.parseColor(alarm ? "#D9433B" : "#C6E6D1"));
+            row.setBackground(rbg);
+
+            LinearLayout top = new LinearLayout(ctx);
+            top.setOrientation(LinearLayout.HORIZONTAL);
+            TextView stName = new TextView(ctx);
+            stName.setText(st.optString("name"));
+            stName.setTextColor(Color.parseColor("#22302A"));
+            stName.setTextSize(14);
+            top.addView(stName, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+            Button cycleBtn = new Button(ctx);
+            cycleBtn.setText("\u27f3 " + st.optString("actName"));
+            cycleBtn.setAllCaps(false);
+            cycleBtn.setOnClickListener(v -> FloatingBubblePlugin.dispatchAction(ctx, "cycle", stId, actId, null));
+            top.addView(cycleBtn);
+            row.addView(top);
+
+            if (alarm) {
+                Button stopBtn = new Button(ctx);
+                stopBtn.setText("TIME'S UP - Stop");
+                stopBtn.setBackgroundColor(Color.parseColor("#D9433B"));
+                stopBtn.setTextColor(Color.WHITE);
+                stopBtn.setOnClickListener(v -> FloatingBubblePlugin.dispatchAction(ctx, "stop", stId, actId, null));
+                row.addView(stopBtn);
+            }
+
+            LinearLayout ctrl = new LinearLayout(ctx);
+            ctrl.setOrientation(LinearLayout.HORIZONTAL);
+            ctrl.setGravity(Gravity.CENTER_VERTICAL);
+            if (blocked) {
+                TextView msg = new TextView(ctx);
+                msg.setText("Tap the player in the app");
+                ctrl.addView(msg);
+            } else if ("game".equals(kind)) {
+                int count = st.optInt("count", 0);
+                Button dec = new Button(ctx);
+                dec.setText("\u2212");
+                dec.setEnabled(count > 0);
+                dec.setOnClickListener(v -> FloatingBubblePlugin.dispatchAction(ctx, "dec", stId, actId, null));
+                TextView cnt = new TextView(ctx);
+                cnt.setText("  " + count + "  ");
+                cnt.setTextSize(16);
+                cnt.setTextColor(Color.parseColor("#22302A"));
+                Button inc = new Button(ctx);
+                inc.setText("+");
+                inc.setOnClickListener(v -> FloatingBubblePlugin.dispatchAction(ctx, "inc", stId, actId, null));
+                ctrl.addView(dec);
+                ctrl.addView(cnt);
+                ctrl.addView(inc);
+            } else {
+                String tStatus = st.optString("timerStatus", "idle");
+                long elapsed = st.optLong("elapsedMs", 0) + ("running".equals(tStatus) ? nowDelta : 0);
+                long sec = elapsed / 1000;
+
+                Button tDec = new Button(ctx);
+                tDec.setText("\u2212");
+                tDec.setEnabled(!"idle".equals(tStatus) && elapsed >= 60000);
+                tDec.setOnClickListener(v -> FloatingBubblePlugin.dispatchAction(ctx, "adjust", stId, actId, -1));
+                ctrl.addView(tDec);
+
+                TextView clk = new TextView(ctx);
+                clk.setText(String.format(" %02d:%02d ", sec / 60, sec % 60));
+                clk.setTextSize(16);
+                clk.setTextColor(Color.parseColor(alarm ? "#D9433B" : ("running".equals(tStatus) ? "#2E9E5B" : ("paused".equals(tStatus) ? "#2F7FD8" : "#22302A"))));
+                ctrl.addView(clk);
+
+                Button tInc = new Button(ctx);
+                tInc.setText("+");
+                tInc.setOnClickListener(v -> FloatingBubblePlugin.dispatchAction(ctx, "adjust", stId, actId, 1));
+                ctrl.addView(tInc);
+
+                long pLeft = st.optLong("paidLeftMs", -1);
+                if (pLeft >= 0) {
+                    long rem = Math.max(0, pLeft - ("running".equals(tStatus) ? nowDelta : 0)) / 1000;
+                    TextView pl = new TextView(ctx);
+                    pl.setText(String.format(" left %02d:%02d ", rem / 60, rem % 60));
+                    ctrl.addView(pl);
+                }
+
+                Button tBtn = new Button(ctx);
+                tBtn.setText("idle".equals(tStatus) ? "Start" : ("running".equals(tStatus) ? "Pause" : "Resume"));
+                tBtn.setOnClickListener(v -> FloatingBubblePlugin.dispatchAction(ctx, "timer", stId, actId, null));
+                ctrl.addView(tBtn);
+            }
+            row.addView(ctrl);
+
+            if (!blocked && "time".equals(kind) && !"idle".equals(st.optString("timerStatus", "idle"))) {
+                LinearLayout adj = new LinearLayout(ctx);
+                adj.setOrientation(LinearLayout.HORIZONTAL);
+                int[] deltas = {-1, 1, 5};
+                for (int d : deltas) {
+                    Button db = new Button(ctx);
+                    db.setText((d > 0 ? "+" : "") + d);
+                    db.setOnClickListener(v -> FloatingBubblePlugin.dispatchAction(ctx, "adjust", stId, actId, d));
+                    adj.addView(db);
+                }
+                EditText customIn = new EditText(ctx);
+                customIn.setHint("min");
+                customIn.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_SIGNED);
+                adj.addView(customIn, new LinearLayout.LayoutParams(dp(54), LinearLayout.LayoutParams.WRAP_CONTENT));
+                Button applyBtn = new Button(ctx);
+                applyBtn.setText("Apply");
+                applyBtn.setOnClickListener(v -> {
+                    try {
+                        int val = Integer.parseInt(customIn.getText().toString().trim());
+                        FloatingBubblePlugin.dispatchAction(ctx, "adjust", stId, actId, val);
+                    } catch (Exception ignored) {}
+                });
+                adj.addView(applyBtn);
+                row.addView(adj);
+            }
+
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            rlp.setMargins(0, dp(6), 0, 0);
+            list.addView(row, rlp);
+        }
+
+        sv.addView(list);
+        LinearLayout.LayoutParams svLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(320));
+        root.addView(sv, svLp);
+
+        LinearLayout foot = new LinearLayout(ctx);
+        foot.setOrientation(LinearLayout.HORIZONTAL);
+        Button openBtn = new Button(ctx);
+        openBtn.setText("Open counter");
+        openBtn.setOnClickListener(v -> {
+            closePanel();
+            Intent launch = new Intent(ctx, MainActivity.class);
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            ctx.startActivity(launch);
+        });
+        Button closeBtn = new Button(ctx);
+        closeBtn.setText("Close");
+        closeBtn.setOnClickListener(v -> closePanel());
+        foot.addView(openBtn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        foot.addView(closeBtn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        root.addView(foot);
+    }
+}

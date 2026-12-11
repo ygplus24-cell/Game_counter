@@ -1,0 +1,6 @@
+{
+  "name": "PlusZone Game Counter",
+  "description": "Offline-first gaming shop counter for PlayStation and VR stations with per-game and timed billing, prepaid time, alarms, reports, and ERP sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

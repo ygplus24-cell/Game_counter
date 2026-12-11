@@ -1,0 +1,510 @@
+# PROMPT: Build "PlusZone Game Counter"
+
+You are a senior full-stack mobile developer. Build the complete application described below. Follow every rule exactly. Where this spec gives a formula, a name, a number or a message, use it as written. Do not simplify, skip features, or substitute libraries. Deliver every file in full (no placeholders, no "rest of the code here"). When finished, run the test suite and report the result.
+
+---
+
+## 1. WHAT THE APP IS
+
+An offline-first mobile app for running a small gaming shop (PlayStation consoles and VR). Staff use one phone to:
+
+- track every console ("station") and what each customer owes,
+- bill either **per game** or **per time block**,
+- take money in advance (deposits and "pay upfront" converted to play time),
+- get alarms when a customer's time is up (even with the phone locked),
+- see reports and history,
+- send each finished session as income to the owner's ERP (Firebase Firestore) when online.
+
+It ships as (a) a PWA website installable on Android and (b) an Android APK built from the same web code with Capacitor. Currency is **ETB (birr)**. The UI language is English. Layout is **portrait, phone first**, and must also fit split-screen windows.
+
+## 2. TECHNOLOGY RULES
+
+- Vanilla JavaScript (ES2017+), HTML, CSS. **No framework, no bundler, no build step** for the web app. Files are served as static files.
+- `core.js` is **pure logic**: no DOM, no storage, no network, no `Date.now()` inside logic functions (every function receives `now` as a parameter). It uses a UMD wrapper so it works in the browser (`window.Core`) and in Node (`module.exports`) for tests. `erp.js` uses the same UMD pattern (`window.ERP`).
+- All money is rounded to 2 decimals with `Math.round(n * 100) / 100`.
+- All times are stored as epoch milliseconds (numbers).
+- Never use `localStorage` for session data (only for tiny UI flags). Use IndexedDB with a localStorage fallback only if IndexedDB is unavailable.
+- Escape every user-provided string before inserting it into HTML (`& < > " '`).
+- Every tap must be saved to storage before the UI re-renders. All state-changing actions go through one serialized promise queue so two fast taps can never interleave.
+
+## 3. FILE STRUCTURE
+
+```
+/index.html            screen shell, header, bottom nav, containers
+/styles.css            all styling
+/core.js               business logic (pure)
+/db.js                 IndexedDB storage layer
+/erp.js                Firestore REST client (pure aside from fetch)
+/app.js                rendering, event handling, timers, alerts, native bridges
+/sw.js                 service worker
+/manifest.json         PWA manifest
+/alarm.wav             default alarm sound (loud, ~2 s)
+/icon-192.png, /icon-512.png
+/tests.js              Node test suite (run with `node tests.js`)
+/README.txt            install instructions (website, APK, ERP, alerts)
+/.github/workflows/build-apk.yml
+/apk/package.json
+/apk/capacitor.config.json
+/apk/scripts/copy-web.js
+/apk/scripts/patch-android.js
+/apk/icons/mipmap-*/ic_launcher*.png
+/apk/native/MainActivity.java
+/apk/native/BubbleController.java
+/apk/native/FloatingBubblePlugin.java
+/apk/native/RingtonePlugin.java   (new, see section 15)
+```
+
+Script load order in `index.html`: `core.js`, `db.js`, `erp.js`, `app.js`.
+
+## 4. DATA MODEL
+
+### 4.1 Settings object
+
+```js
+{
+  business: 'PlusZone',
+  currency: 'ETB',
+  sound: true,
+  carMode: 'game',            // default billing mode for Car Simulator: 'game' | 'time'
+  interval: 10,               // minutes per time block (integer >= 1)
+  autoStart: true,            // new empty session starts automatically
+  extraAmounts: [5,10,50,100,200], // quick "Add birr" buttons (max 8, each > 0)
+  floatingBubble: true,       // bubble enabled (default ON)
+  bubblePos: { x: 0, y: 200 },// last bubble position
+  alertSound: { uri: '', title: '' }, // chosen phone ringtone (Android app); empty = default
+  layout: 5,                  // settings schema version (used by migrations)
+  erp: {
+    enabled: false, auto: true,
+    projectId: '', apiKey: '', databaseId: '(default)', collection: 'erp_state', docId: 'main',
+    walletId: '', wallets: [], category: 'Daily Income', branch: '', operator: '',
+    since: 0, device: ''
+  },
+  stations: [ /* see 4.2 */ ]
+}
+```
+
+**Do NOT hardcode any real project ID, API key or database ID.** They are blank by default and typed by the owner in Settings.
+
+### 4.2 Stations and activities
+
+```js
+Station  = { id, name, loserPays: bool, activities: [Activity] }   // VR has no loserPays
+Activity = {
+  id, name,
+  type: 'fc' | 'gta' | 'car' | 'vr',
+  billing: 'game' | 'time' | 'both',
+  price: number,        // per game
+  timePrice: number,    // per time block
+  versus?: true         // only FC27 Multiplayer
+}
+```
+
+**Default stations (in this exact order):**
+
+| Station id | Name | Activities |
+|---|---|---|
+| `ps5-1` | PS5 1 | FC27 Multiplayer (`fc-multi`, both, 20/20, versus), FC27 Single Player (`fc-single`, both, 20/20), GTA 6 (`gta6`, both, 30/30) |
+| `ps5-2` | PS5 2 | same as PS5 1 |
+| `ps4-1` | PS4 1 | FC27 Multiplayer (15/15, versus), FC27 Single Player (15/15), Car Simulator (`car`, type car, both, 20/20) |
+| `ps4-2` | PS4 2 | FC27 Multiplayer, FC27 Single Player (15/15) |
+| `ps4-3` | PS4 3 | FC27 Multiplayer, FC27 Single Player (15/15) |
+| `vr` | VR | VR Games (`vr`, type vr, billing `game`, price 30, timePrice 0) |
+
+All PS stations have `loserPays: true`. VR is per game only.
+
+**Validation (`validStation`)**: id exists, name is a string, activities is a non-empty array, every activity has id, string name, billing in `game|time|both`, finite `price` and `timePrice`.
+
+**`mergeSettings(saved)`** starts from defaults and copies only valid fields from saved data (strings trimmed and non-empty, booleans type-checked, `interval` rounded and >= 1, `extraAmounts` max 8 numbers > 0, `stations` only if every station is valid, `erp` keys copied only when the type matches the default). It also runs migrations keyed on `saved.layout` and must never crash on garbage input.
+
+### 4.3 Session
+
+```js
+{
+  id: 'S20261210-001',          // 'S' + YYYYMMDD + '-' + 3-digit counter (max existing for that day + 1)
+  status: 'active' | 'completed',
+  stationId, startedAt, finishedAt: null,
+  items: { 'stationId:actId': Item },
+  stationsUsed: [{id, name}],
+  deposits: [{ t, amount, adjust?: true, prepaid?: true }],
+  split: { on: bool, players: [{id:'p1',name:'Player 1'},...] } | undefined,
+  log: [{ t, a, ...extra }],
+  audit: [{ t, reason, before, after, changes:[{field,from,to}] }],
+  total: 0, deposit: 0, refund: 0, paid: null|bool, paidAt: null|ms,
+  erp: { sent: number, txIds: [] } | undefined,
+  walletId?: string
+}
+```
+
+### 4.4 Item (one billed line per station + activity)
+
+```js
+{
+  key: 'ps5-1:fc-multi', stationId, stationName, actId, name, type,
+  billing, mode: 'game' | 'time',
+  gamePrice, timePrice,          // SNAPSHOT of prices when the line was created
+  interval,                      // SNAPSHOT of settings.interval
+  limitMin: 0,                   // manual alert time in minutes (0 = off)
+  alerted: false,
+  extras: [{ t, amount, kind: 'money'|'time', adjust? }],   // "Add birr" (see section 6.4)
+  prepaid: [{ t, amount }],      // "Pay upfront" payments (see section 7)
+  count: 0,                      // games counted
+  byPlayer: { p1: n, p2: n },    // loser-pays games per player (optional)
+  timer: { acc: 0, since: null, running: false, started: false, done: false }
+}
+```
+
+Prices are snapshotted into the item the first time it is used in a session. Changing prices in Settings affects only **new** lines, never lines already created and never finished sessions.
+
+### 4.5 Log entries
+
+Every change appends `{ t, a, ... }` to `session.log`. Actions (`a`): `start`, `+`, `-`, `mode`, `timer`, `merge`, `remove`, `split`, `player`, `deposit`, `deposit-set`, `deposit-undo`, `extra`, `extra-undo`, `prepay`, `prepay-undo`, `move`, `end`. `logText(entry)` returns a readable sentence for each, for example `PS5 1 · FC27 Multiplayer +1 → 3` or `Moved PS5 1 → PS5 2`.
+
+## 5. STORAGE (`db.js`)
+
+`window.DB` exposes: `open()`, `usingIndexedDB()`, `load()` → `{settings, sessions}`, `putSession(s)`, `deleteSession(id)`, `putSettings(settings)`, `replaceAll({settings, sessions})`.
+
+- IndexedDB name `pluszone-game-counter`, version 1, object stores `sessions` (keyPath `id`) and `meta` (keyPath `key`, settings stored under key `settings`).
+- Values are stored as deep copies (`JSON.parse(JSON.stringify(x))`).
+- `replaceAll` clears sessions and writes everything in **one transaction** (all or nothing).
+- Fallback: if IndexedDB is missing or errors on open, use `localStorage` key `pluszone-game-counter-data`.
+- On startup call `navigator.storage.persist()` if available.
+- `core.js` marks sessions that changed (`state.dirty = {put:{}, del:{}}`), and `app.js` writes exactly those after every action (`flushDirty`).
+
+## 6. BILLING RULES (core.js)
+
+### 6.1 Billing modes per activity
+
+- `game`: per game only (VR). No timer.
+- `time`: timer only.
+- `both`: staff switch with a toggle **"Per game" / "Per {interval} min"** on the activity row. The starting mode is `game` for every activity except Car Simulator, which starts in `settings.carMode`.
+
+FC27 Multiplayer, FC27 Single Player and GTA 6 are `both` and in practice are mostly used as **timed** play.
+
+### 6.2 Per-game billing
+
+`gameAmount = count * gamePrice`. `+` adds one, `−` removes one; count can never go below 0 (throw `RangeError('Count is already 0')`). Changing a line's mode is blocked for the counter if the mode is not `game` (message: `Switch {name} to per-game billing first`).
+
+### 6.3 Timed billing
+
+- `itemMs(item, now) = timer.acc + (timer.running ? max(0, now - timer.since) : 0)`
+- `blocks = timer.started ? max(1, ceil(itemMs / (interval * 60000))) : 0`
+- `timeAmount = blocks * timePrice` (unless prepaid or time-extras apply, see 6.4 and 7)
+- Timer status: `running` if running; `idle` if not started; otherwise `done` if `timer.done`, else `paused`.
+- **Actions:**
+  - `start`: only from idle. Requires mode `time`. Sets `started=true, running=true, since=now, done=false`, and `acc = backMin * 60000` where `backMin` is the "started earlier" minutes (0 to 600, rounded to whole minutes; throw `Started time must be between 0 and 600 minutes ago` otherwise).
+  - `pause`: only from running. `acc += now - since`, `running=false`.
+  - `resume`: only from paused or done. `running=true, since=now, done=false`.
+  - `finish`: from running or paused. Stops the timer and sets `done=true`.
+  - `adjustTime(deltaMin)`: only after started. `deltaMin` is a non-zero number, absolute value <= 600. `acc += deltaMin*60000`. Reject if the result would be below 0 (`RangeError('That is more than the time played')`). If an alert exists and the new elapsed time is below it, reset `alerted=false`.
+- Changing mode on a running timer first pauses it (adds elapsed to `acc`) and logs `paused (mode change)`.
+- While the app is open, ring a short double beep (660 Hz then 990 Hz) and toast `"{station} · {name}: new {interval}-min block"` whenever a running item enters a new block.
+
+### 6.4 Extra birr ("Add birr")
+
+- `Add birr` is shown for **per-game** lines as a plain surcharge (`kind: 'money'`, added to the bill as is).
+- For **timed** lines the money-buys-time behaviour is replaced by **Pay upfront** (section 7). Do not show "Add birr" for timed lines.
+- Amounts: quick buttons from `settings.extraAmounts` plus an "Other amount" input. Validation: finite, > 0, <= 100000, rounded to 2 decimals.
+- Each extra can be removed (× button), which logs `extra-undo` and sets `alerted=false`.
+
+### 6.5 Session total
+
+`sessionTotal = Σ itemCharge(item).total` over all items.
+
+`itemCharge` returns `{ games, blocks, ms, gameAmount, timeAmount, extraAmount, prepaidAmount, overBlocks, total }`.
+
+### 6.6 Deposits (money paid in advance, general)
+
+- `addDeposit(amount)`: finite, > 0, rounded to 2 decimals. Quick buttons **50, 100, 200, 500** plus an "Add another amount" field.
+- `setDeposit(total)`: "the customer has paid X in total". Records the difference as `{amount: diff, adjust: true}`. `total >= 0`.
+- `undoDeposit()` removes the last; `removeDeposit(index)` removes one.
+- `balance(s, now)` returns `{ total, deposit, due: max(0,total-deposit), refund: max(0,deposit-total) }`. For completed sessions it uses the stored `s.total` and `s.deposit`.
+- "Empty session" = no deposits, no counts, no started timers, no extras, no prepaid. The first change on an empty session resets `startedAt = now`.
+
+### 6.7 Loser pays (per-game only)
+
+Only for activities with `versus: true` (FC27 Multiplayer) on stations with `loserPays: true`, and only in `game` mode.
+
+- Segmented control **Shared / Loser pays**. Turning it on creates `split = {on:true, players:[Player 1, Player 2]}`.
+- 2 to 6 players. Add, rename (max 16 chars, unique, case-insensitive), remove (only if the player has no games and at least 2 players remain).
+- When on, the plain `+` / `−` are blocked (`Loser pays is on: tap + on the player who lost` / `Tap − on the player whose game to remove`). `+` on a player adds a game charged to that player (`byPlayer[pid]++`, `count++`); `−` undoes one.
+- `playerTotals(session, now)` returns each player's games and amount (`games * gamePrice`) and a `shared` remainder (everything not assigned).
+- Loser pays is **rejected for timed lines**: `Loser pays works with per-game billing`.
+
+### 6.8 Move / join
+
+`moveSession(sessionId, toStationId, now)`:
+
+- Reject if not active, unknown station, or same station.
+- Target station is **free or empty** → the session moves: running timers are paused (their elapsed is saved in `acc`), `stationId` changes, `stationsUsed` gets the new station, log `move`. If an empty session sat on the target, delete it. Then, if `autoStart`, start a fresh session on the station it left.
+- Target station is **busy** → **join**: the moving session merges into the target session, which keeps its own ID.
+  - Lines with identical `gamePrice`, `timePrice` and `interval` are combined (counts added, extras and prepaid concatenated, `byPlayer` summed, timers' `acc` added). Otherwise the line is kept separately under key `{key}#{sessionId}`.
+  - Players are lined up by name; new names are added.
+  - Deposits are concatenated and sorted by time. `stationsUsed` merged. `startedAt` = the earlier of the two. Logs merged and sorted by time. Log `merge`.
+  - All running timers are paused in the join.
+- After a move, charges from an earlier station are shown in a "Charges from earlier station" block on the new station card, where each line can be decreased by one game (`−`) or removed entirely (`×`).
+
+### 6.9 Finish
+
+`finishSession(stationId, paid, now)`:
+
+- Stops running timers (`done=true`).
+- If nothing was used (no counts, no started timers, no extras, no prepaid) the session is **discarded** (not saved) and returns `{discarded:true, refund: depositTotal}`.
+- Otherwise: `status='completed'`, `finishedAt=now`, `total=sessionTotal`, `deposit=depositTotal`, `refund=max(0,deposit-total)`, `paid=!!paid`, `paidAt`, log `end`.
+- If `autoStart`, start a new empty session on that station.
+
+The Finish panel shows the amount. When deposits cover the bill it shows **"Finish · give back {refund}"** (if any) and no "Not paid yet" button; otherwise buttons **Paid**, **Not paid yet**, **Keep going**. When the ERP is on, wallet chips ("Money went to") let the operator choose the wallet before finishing.
+
+### 6.10 Corrections and payment status
+
+- `setPaid(sessionId, paid)`: for completed sessions only. Writes an audit entry (`Marked as paid` / `Marked as unpaid`).
+- `correctSession(sessionId, changes, reason)`: completed sessions only; **reason required**. Editable: games per line, per-player counts, extra birr, minutes (timed lines), deposit, paid flag. Counts are whole numbers >= 0. After applying: recompute `total` and `refund`, and push an audit entry `{t, reason, before, after, changes[]}`. Throw `Nothing was changed` if there is no difference.
+
+## 7. PAY UPFRONT = TIME (NEW REQUIREMENT)
+
+Applies to lines in **timed mode** (FC27 Multiplayer, FC27 Single, GTA 6, Car Simulator in time mode).
+
+**Rules**
+
+1. The customer can pay any amount upfront. The amount **must be a positive multiple of 5 birr** (5, 10, 15, 20, …). Reject every other value (cents, 7, 12, 0, negatives, empty) with the message `Enter an amount in multiples of 5 birr`.
+2. The **whole** amount becomes play time. There is no free first block.
+   `paidMinutes = amount / timePrice * interval`
+   `paidMs = Math.round(amount / timePrice * interval * 60000)`
+   Examples with a 10-minute block: PS5 FC27 (20/block): 5 → 2 min 30 s, 10 → 5 min, 20 → 10 min. PS4 FC27 (15/block): 5 → 3 min 20 s, 10 → 6 min 40 s, 15 → 10 min. GTA 6 (30/block): 5 → 1 min 40 s, 10 → 3 min 20 s, 30 → 10 min.
+3. The timer runs to the exact second. Never round paid time to whole minutes. Show it as `m min ss s` (for example `3 min 20 s`).
+4. Total paid time of a line is `Σ prepaid amounts` converted the same way. More payments add more time.
+5. **Alert:** while a line has prepaid time, the alert rings at `paidMs` of elapsed time (this replaces the manual alert time for that line). When more is paid, set `alerted=false` so it rings again at the new end.
+6. **Bill for a line with prepaid time:**
+   - `prepaidAmount = Σ prepaid`
+   - `overMin = max(0, elapsedMin - paidMinutes)`
+   - `overBlocks = overMin > 0.0001 ? ceil(overMin / interval - 1e-9) : 0`
+   - `timeAmount = prepaidAmount + overBlocks * timePrice`
+   - If the customer finishes **before** the paid time is used, the bill is still the prepaid amount (no automatic refund). Staff can lower it with a correction if needed.
+7. A prepaid payment is **also recorded as a deposit** (`{t, amount, prepaid:true}`) so the "amount due" shows only the overtime, and the ERP receives the money as already received.
+8. Before confirming, the UI shows a preview: `{amount} {currency} = {m min ss s} on {station · game}`.
+9. UI: on a timed line add a **"Pay upfront"** section with quick buttons **5, 10, 20, 50, 100** and a custom input (type=number, step=5, inputmode=numeric) plus an "Add" button. A list of payments (time, amount, minutes bought) with a × to undo each (log `prepay-undo`, remove the matching deposit). The line shows a countdown **"Paid time left: mm:ss"** and turns red with "Overtime +mm:ss" once exceeded.
+10. Pay upfront may be added before the timer starts. Starting the timer then counts down the paid time.
+11. Log entry `prepay` text: `{station} · {name}: paid {amount} upfront = {minutes text}`.
+
+## 8. TIMER ALERTS
+
+- **Alert time is set per minute.** No preset chips. Each timed line has an **"Alert at"** row with one numeric input (whole minutes, `inputmode=numeric`, placeholder `min`) plus **−1 / +1 minute stepper buttons** next to it, so staff can set any exact minute (for example 7, 13, 25). The alert is saved as soon as the value changes. Valid range 1 to 600; empty or `0` turns the alert off. Values outside the range or with decimals are rejected with `Alert time must be between 1 and 600 minutes`.
+- The row shows live status text: `rings in mm:ss` while running, `limit N min` while paused, `Time's up +mm:ss` after it fires.
+- The alert time is measured in **minutes of play on that line** (elapsed timer time), and works the same in the main app and (when shown) in the bubble.
+- `alertMin(item)` = prepaid minutes if any prepaid exists, otherwise `limitMin`.
+- `timeUp(item, now)` = `alertMin > 0 && timer.started && itemMs >= alertMin*60000`.
+- `dueAlerts(state, now)` returns running items that are time-up and `!alerted`.
+- When due: mark `alerted=true`, save the session, then in the web app: play the alert sound, vibrate `[300,150,300,150,300]`, show a toast for 9 seconds (`"{station} · {name}: {minutes} min is up"`), show a system notification if permission is granted, and then **ring again every 1 minute (60 seconds) until the operator stops it** (see "Stopping the alarm" below). Each repeat plays the sound and vibrates; the toast is not repeated.
+- Keep the screen awake (`navigator.wakeLock.request('screen')`) while any running timer has an alert that has not fired yet and the page is visible.
+- A station card whose alarm is active shows a red "TIME'S UP" state and a large **Stop alarm** button.
+- **Stopping the alarm:** the repeating ring ends only when the operator does one of these: taps **Stop alarm** (station card or bubble row), pauses or finishes the timer, adds time (`adjustTime` forward or a new prepaid payment so the alert time is no longer reached), changes or clears the alert minutes, moves the session, or finishes the session. Stopping silences all further repeats for that line but keeps the line marked `alerted=true`, so it does not start again. Store runtime repeat state in memory (`repeats[sessionId + key] = {last}`); on app restart, a line that is still time-up and still running resumes ringing every minute until stopped.
+- Safety limit: stop repeating automatically after **30 minutes** of ringing (30 repeats) to avoid draining the battery, and keep the red TIME'S UP state.
+- Default web sound: play `alarm.wav` at volume 1; if autoplay is blocked, fall back to a Web Audio beep pattern (1046 Hz / 1568 Hz alternating, 8 beeps).
+
+### 8.1 Alert sound from the phone's ringtones
+
+- **Android app:** In Settings → "Alert sound", a button **"Choose alert sound"** launches `RingtoneManager.ACTION_RINGTONE_PICKER` with `EXTRA_RINGTONE_TYPE = TYPE_RINGTONE | TYPE_NOTIFICATION | TYPE_ALARM`, `EXTRA_RINGTONE_SHOW_DEFAULT = true`, `EXTRA_RINGTONE_SHOW_SILENT = false`, and the current URI preselected. The result (URI and title from `RingtoneManager.getRingtone(...).getTitle(...)`) is saved in `settings.alertSound`. The screen shows the chosen name. Buttons: **Test alert (10 s)** and **Use default** (clears the choice).
+- Android fixes a notification channel's sound after creation, so the plugin creates a **new channel per sound**: channel id `alarm-{hash(uri)}`, importance HIGH, `AudioAttributes` usage ALARM, content type SONIFICATION, vibration on, the chosen URI as the sound. After creating a channel, delete the older `alarm-*` channels. Scheduled alarms use the current channel id.
+- Because the Local Notifications plugin only accepts bundled raw files, implement this in the **native `RingtonePlugin`** (methods `pick()`, `ensureChannel({uri})`, `deleteOldChannels({keep})`), and let `app.js` schedule the notifications through the Local Notifications plugin with `channelId` set to the returned id.
+- **Web version:** browsers cannot list phone ringtones. Provide **"Choose a sound file"** (`<input type=file accept="audio/*">`), store the file in IndexedDB (store `meta`, key `alertSoundFile`), and play it when a timer ends while the app is open. Show a note: `For alarms while the phone is locked, use the Android app.`
+
+## 9. SCREENS AND UI
+
+### 9.1 Shell (`index.html`)
+
+- **Header:** logo (green rounded square `#2e9e5b` with a white "+"), app title text, ERP status pill (hidden until the ERP is on, tapping opens Settings), connection pill (`Offline ready` / `Online` / `Offline`), settings gear button.
+- **Main:** one container `#view` that is re-rendered.
+- **Bottom nav** (4 buttons with icons): **Home, Reports, History, Settings**.
+- **Update banner** (hidden): `A new version is ready` + **Reload** button.
+- **Toast** area with `role=status`, **bottom sheet** container for the session detail.
+- Colours: primary green `#2e9e5b`, page background `#eef8f0`, cards white with rounded corners and soft shadow, red for destructive and "time's up", amber for unpaid. Minimum touch target 44 px. Use `viewport-fit=cover` and respect safe areas.
+
+### 9.2 Home
+
+1. **Quick Add bar** (collapsible, remembered in `localStorage` key `pz-quick`): a grid of cells, one per station: station name, current game (tap the `⟳` label to cycle games on that station), `−`, a middle button, `+`. Middle shows the **count** for per-game lines or the **live timer** (mm:ss) for timed lines. Tapping the station name or middle scrolls to that station card. Disabled states: `−` disabled at 0; `+`/`−` disabled when loser-pays blocks it.
+2. **One card per station**, id `card-{stationId}`:
+   - Header: station name, status chip (Free / In use), running total and elapsed info.
+   - One **row per visible activity**: name, price label, mode toggle (when `both`), the controls (counter for game mode; timer controls for time mode), the line's charge, and the "last added N min ago" tag.
+   - Timer controls (time mode): **Start / Pause / Resume / Finish**, live `mm:ss` (updates every second), alert chips, **Adjust time** chips (`−1`, `+1`, `+5` min), a custom minutes adjust input, and the **Pay upfront** section (section 7). Before the timer has started show **Started earlier** (section 9.4).
+   - Extras row: **Add birr** (per-game lines), **Deposit** (shows "Deposit +" once a deposit exists), and reveal chips to show hidden activities (for stations with `fc-single`, only FC27 Single is shown by default; other games appear when revealed or when they have charges).
+   - Loser-pays block (multiplayer, per-game): Shared / Loser pays toggle, player rows with name, games, amount, `−` / `+`, × to remove a player with no games, **+ Add player** (max 6).
+   - Bottom buttons: **Move** and **Finish session**.
+   - Panels (only one open per station): Move (list of other stations, busy ones labelled "Join {name}"), Add birr, Deposit, Finish.
+   - Balance line: `Total · Paid in advance · Due` or `Give back`.
+
+### 9.3 Reports
+
+Chips: **Day, Week, Month, Custom** with a date picker (custom has From and To). Week starts **Monday**. For the selected range of **completed** sessions (by `finishedAt`) show:
+
+- Big number **Collected** (sum of totals of paid sessions).
+- **Not paid yet** (sum of `total − min(deposit,total)` for unpaid sessions) and **Deposits on unpaid**.
+- Counts: sessions, paid sessions, unpaid sessions.
+- Game totals: FC27 games and minutes, GTA games and minutes, Car games and minutes, VR games.
+- Bars **By station** and **By game** (paid sessions only), sorted high to low.
+
+### 9.4 "Started earlier" (main app only, replaces the preset chips)
+
+- **Remove** the preset chips (1, 2, 3, 5, 10 min ago) everywhere in the app.
+- Before a timed line's timer has started show a label **"Started earlier"** with a **single numeric input** (minutes, whole numbers, 0 to 600, placeholder `minutes ago`) and a **Start** button. Pressing Start starts the timer with that many minutes already elapsed (`timerAction('start', …, backMin)`). Empty input starts normally (0). Out-of-range values show the core error as a toast.
+- The plain **Start** button (no minutes) stays.
+- **This control does NOT appear in the floating bubble.**
+
+### 9.5 History
+
+Filter chips **All sessions / Not paid yet**. Newest first, 40 rows then **Show more**. Each row: session id, Paid / Not paid chip, total, then the stations used and a game summary (for example `PS5 1 · FC27 3 · GTA 1h`), plus `corrected` when the audit shows a non-payment change. Tapping a row opens a **bottom sheet**:
+
+- Header with id, chip, close ×.
+- Start and end time and duration.
+- Lines per item with the maths (`3 × 20`, `42:10 played, 5 × 15 (per 10 min)`, prepaid lines `paid 20 = 10 min, then 2 more blocks × 20`).
+- Loser-pays summary, deposit, refund.
+- **Mark as paid / not paid**, **Correct session** (edit mode with number inputs per line, per-player, extra, minutes, deposit, paid, and a required reason; **Save correction** / **Cancel**).
+- Audit trail (open by default) and a collapsible **Every adjustment** list built with `logText`.
+- ERP status line and a **Send now** button when the ERP is on and money is pending.
+
+### 9.6 Settings
+
+Sections in this order:
+
+1. **Business:** name, currency, sound on/off.
+2. **Billing:** auto-start toggle, billing interval (integer >= 1), default Car Simulator mode, extra-birr buttons (comma separated, max 8), explanatory note that new prices apply only to new lines.
+3. **One section per station:** station name, "Offer loser pays" checkbox (only if it has a `versus` activity), and per activity: name, price per game (if billing is not `time`), price per block (if billing is not `game`).
+4. **Alerts:** Android → "Background alerts" (Allow notifications & exact alarms, Test alert 10 s, Choose alert sound, Use default, current sound name). Web → "Alarm sound" (Test, Choose a sound file).
+5. **Floating bubble:** on/off switch (default on) and permission helper (Android).
+6. **Plus Game Zone ERP:** see section 11.
+7. **Backup:** Export backup, Import backup, Install app (when the browser offers it), storage type note.
+
+All settings save on change and take effect immediately without a page reload.
+
+## 10. FLOATING BUBBLE (NEW REQUIREMENT)
+
+### 10.1 Behaviour
+
+- The bubble **shows automatically every time the app opens** (when `floatingBubble` is on) and stays on screen. It is a small round green button with a "+" and a small red badge showing the number of stations with an alarm.
+- **Android app:** a native overlay (`WindowManager`, `TYPE_APPLICATION_OVERLAY`, needs the "Display over other apps" permission). It is visible inside the app and over other apps. The first time, ask for the permission (open `ACTION_MANAGE_OVERLAY_PERMISSION`), then enable the bubble when the user returns.
+- **Web/PWA:** a draggable in-page bubble (fixed position, `touch-action: none`), visible only inside the app.
+- **Drag** anywhere; position is saved in `settings.bubblePos` and restored. A tap (movement below ~10 px) toggles the panel. Keep it within the screen and away from system bars.
+
+### 10.2 Panel contents (Quick Add for ALL stations)
+
+One compact row per station (scrollable if needed). Each row shows the station name, the current game (tap to cycle games on that station) and:
+
+- **Per-game line:** `−` button, the count, `+` button.
+- **Timed line:** the **live timer** (`mm:ss`, updating every second while the panel is open), a **Start / Pause / Resume** button, and time-adjust buttons **`−1`, `+1`, `+5` min** plus a **custom minutes input with an Apply button** (accepts positive and negative values, whole numbers, absolute value <= 600). If the line has prepaid time also show `left mm:ss`.
+- A red **TIME'S UP** state on rows whose alarm is active, with a **Stop** button that stops the every-minute ringing for that line (same function as the station card's Stop alarm).
+- Loser-pays stations in loser-pays mode show `Tap the player in the app` instead of +/−.
+- **The bubble has no "Started earlier" control.**
+- Footer: **Open counter** button (brings the app to the front) and a close/collapse control.
+
+Every tap runs the **same `core.js` function** as the main screen (`adjustCount`, `timerAction`, `adjustTime`), is saved, and the panel and the main screen update immediately.
+
+### 10.3 Architecture
+
+- **Source of truth is the web app's state.** The native overlay sends actions to JavaScript and receives fresh snapshots back.
+- Plugin `FloatingBubble` methods: `hasPermission()`, `requestPermission()`, `show({data})`, `hide()`, `update({data})`, `isShown()`. Plugin event `bubbleAction` with payload `{type:'inc'|'dec'|'timer'|'adjust', stationId, actId, value}`.
+- `app.js` listens for `bubbleAction`, queues the matching action through the serialized queue, then calls `FloatingBubble.update({data: snapshot})`. The snapshot is a JSON array of stations: `{id, name, kind, actId, actName, mode, count, timerStatus, elapsedMs, paidLeftMs, alarm, blocked}`.
+- If the WebView is not alive, the native side stores the action in `SharedPreferences` and opens the app; the app replays the stored actions on start.
+- While the panel is closed, the overlay does nothing in the background (no foreground service). While it is open it refreshes its timers once per second from the last snapshot. It also wakes at the next alert time via an alarm so the badge stays correct.
+
+## 11. ERP SYNC (`erp.js`)
+
+Firestore REST API, API-key auth, no SDK.
+
+**Connection settings** (typed by the owner): `projectId`, `apiKey`, `databaseId` (default `(default)`), `collection` (default `erp_state`), `docId` (optional; if empty the code finds the single document in the collection), `walletId`, `category` (default `Daily Income`), `branch`, `operator`, `since` (only sessions finished after this time are sent), `device` (random 4-character id generated once), `enabled`, `auto`.
+
+**Value conversion:** implement `fromValue/fromFields/toValue/toFields` for string, integer, double, boolean, null, array, map. Unknown types (timestamps, references, bytes) are kept untouched in `{__raw: …}` so a write never corrupts them.
+
+**HTTP helper:** 20-second timeout via `AbortController`. Friendly errors: 400 with "API key" → `The ERP rejected the API key`; 403 → `The ERP refused access (check the Firestore rules and the API key restrictions)`; 404 → `ERP database, collection or document not found…`; 429 → `The ERP is busy, will try again`; network → `Could not reach the ERP (check the internet)`.
+
+**`test(cfg)`:** finds the document, reads it, returns `{docId, transactions: count, wallets: [{id,name,type}]}`. Active wallets exclude those with `isArchived`, `isDisabled`, or status `ARCHIVED`/`DISABLED`. Wallets/transactions are read from the document root, falling back to `data.state.*`.
+
+**`push(cfg, items, who)`:** up to 4 attempts:
+1. Read the document and its `updateTime`.
+2. Require at least one active wallet.
+3. Skip transactions whose id already exists (root or `state`) or is in `deletedEntityIds`. Throw if a transaction's `walletId` is not an active wallet.
+4. Append new transactions to `transactions` and audit entries to `auditLogs`.
+5. Commit with `documents:commit`, **updating only** `transactions, auditLogs, updatedAt, updatedBy`, with `currentDocument.updateTime` as a precondition. Never touch wallet balances.
+6. On `FAILED_PRECONDITION`, `ABORTED` or HTTP 409, re-read and retry; after the 4th failure throw `The ERP was being edited at the same time — will try again shortly`.
+
+**Transaction shape:**
+
+```js
+{
+  id: 'tx-counter-' + device + '-' + sessionId + (n > 1 ? '-' + n : ''),
+  date: ISO time (finishedAt for the first send, now for follow-ups),
+  type: 'INCOME', amount: delta, walletId, category, branch?,
+  description: 'PS5 1, PS5 2 - S20261210-003' + (n>1 ? ' (rest paid)' : (paid ? '' : ' (advance)')),
+  creatorId: 'counter-app', creatorName: operator || 'Counter Operator',
+  notes: 'Sent from Game Counter · FC27 3 games · GTA 6 40 min · extra birr 10 · paid in advance 50 · loser pays: Player 1 40, Player 2 20',
+  refType: 'GAME_SESSION', refId: sessionId, source: 'manual', lastUpdatedAt: ISO
+}
+```
+
+Audit entry: `{id:'aud-…', timestamp, actorId:'counter-app', actorName, action:'COUNTER_INCOME_SYNC', entity:'Transaction', entityId, diffAfter:{amount,walletId,description}, branch}`.
+
+**What gets sent (`core.js`):**
+- `erpTarget(s)` = money actually received: `paid ? total : min(deposit, total)` (0 for non-completed), rounded.
+- `erpDelta(s)` = `erpTarget − s.erp.sent`.
+- Eligible: completed, `total > 0`, `finishedAt >= cfg.since`.
+- `erpPending` = eligible sessions with delta > 0 (oldest first). `erpIssues` = eligible sessions with delta < 0 (corrected downwards after sending): show a red warning listing the session ids that must be fixed by hand in the ERP.
+- After a successful push, store `s.erp = { sent: target, txIds: [...] }` and save the session.
+
+**App behaviour:** a pill in the header shows state (`ERP: sent`, `ERP: N waiting`, `ERP: offline`, `ERP: error`). Sync runs: 400 ms after each finish (when `auto` and `enabled`), when the device goes online, on app start, and when pressing **Send now**. **Test connection** loads the wallets, selects a `CASH` wallet by default, and lets the user pick a "Default wallet" from a dropdown. Sessions finished offline are queued automatically.
+
+## 12. BACKUP
+
+- **Export:** downloads `pluszone-backup-YYYY-MM-DD.json` with `{app:'PlusZone Game Counter', version:1, exportedAt, settings, sessions}`.
+- **Import:** validates (`app` name matches, `settings` object, `sessions` array; each session has id, items, log array, status `active|completed`; no duplicate ids; at most one active session per station; missing `audit` becomes `[]`), shows a confirmation that it **replaces** current data, then calls `DB.replaceAll` (one transaction) and re-renders. Any error leaves data untouched.
+
+## 13. PWA
+
+- `manifest.json`: name `PlusZone Game Counter`, short name `Game Counter`, `display: standalone`, `orientation: portrait`, theme `#2e9e5b`, background `#eef8f0`, `start_url ./index.html`, icons 192 and 512 (also maskable), and **shortcuts** Quick add (`?go=home`), Reports (`?go=reports`), History (`?go=history`), Settings (`?go=settings`). On start, read `?go=` and open that page, then clean the URL with `history.replaceState`.
+- `sw.js`: cache name `pz-game-counter-v1` (bump on every change), pre-cache all assets, activate with `skipWaiting` + `clients.claim`, **cache-first with background refresh** for same-origin GET requests, ignore cross-origin requests (ERP calls go straight to the network), offline fallback to `index.html`.
+- On `controllerchange` (when a previous controller existed) show the **update banner**. Register the service worker only on `http(s)`.
+
+## 14. TICK LOOP AND LIVE UPDATES
+
+- A 1-second timer runs **only while at least one timer is running** and the page is visible. It updates live elements (`[data-live]` for timers and "paid time left") in place without a full re-render, checks block changes, runs `checkAlerts`, and (native) refreshes the bubble snapshot.
+- Pause the loop on `visibilitychange` hidden; resume and re-render when visible.
+- Skip a full re-render while the user is typing in an input (`redrawIfIdle`).
+
+## 15. ANDROID APP (Capacitor 6)
+
+- `apk/package.json`: dependencies `@capacitor/android ^6.2.0`, `@capacitor/core ^6.2.0`, `@capacitor/local-notifications ^6.1.0`; devDependency `@capacitor/cli ^6.2.0`.
+- `capacitor.config.json`: `appId: com.pluszone.gamecounter`, `appName: PlusZone Game Counter`, `webDir: www`, `server.androidScheme: https`.
+- `scripts/copy-web.js`: copies `index.html, styles.css, core.js, db.js, erp.js, app.js, sw.js, manifest.json, alarm.wav, icon-192.png, icon-512.png` into `apk/www`.
+- `scripts/patch-android.js` (run after `npx cap add android`): adds permissions `SCHEDULE_EXACT_ALARM`, `USE_EXACT_ALARM`, `VIBRATE`, `SYSTEM_ALERT_WINDOW`, `POST_NOTIFICATIONS`; copies the native Java files and registers the plugins in `MainActivity`; copies launcher icons into `mipmap-*` and sets background colour `#2E9E5B`; copies `alarm.wav` to `res/raw`. A `--no-bubble` flag skips the overlay and its permission.
+- **Native alert scheduling (`syncNativeAlerts`):** for every running timed line with an alert time and `!alerted`, schedule local notifications at the exact end time and then **every 60 seconds after it, 30 notifications in total (offsets 0, 60, 120 … 1740 seconds)**, on the current alarm channel, `allowWhileIdle` on, exact. When the operator stops the alarm, taps **Stop alarm**, opens the app and stops it, or the timer is paused, finished or extended, **cancel every remaining notification for that line** immediately. Notification ids come from a stable hash of `sessionId + itemKey + offset`. Cancel notifications that are no longer wanted (timer paused, finished, moved, or alert changed). Re-sync after every state change and on app start.
+- On Android the web-level sound is disabled (`LN` present) and the native channel does the ringing.
+- **Permissions helper:** button "Allow notifications & exact alarms" requests notification permission and opens the exact-alarm setting when needed; a one-time hint toast points to Settings; **Test alert (10 s)** schedules a notification in 10 seconds.
+- **Battery:** instruct in the UI and README to set the app battery use to **Unrestricted**.
+- `.github/workflows/build-apk.yml`: on `workflow_dispatch` and pushes to `main`/`master`. Node 20, Java 17 (Temurin). Steps: `npm install`, copy web, `npx cap add android`, `npx cap sync android`, patch. Build `./gradlew assembleDebug --no-daemon` with `continue-on-error`; if it fails, remove `android`, rebuild **without the bubble** (`--no-bubble`) and emit a warning. Upload `apk/android/app/build/outputs/apk/debug/app-debug.apk` as artifact `PlusZone-Game-Counter-apk`.
+
+## 16. TESTS (`node tests.js`)
+
+Write a self-contained test file (no framework, plain `assert`, print `N checks passed`) that loads `core.js` and `erp.js` and covers, at minimum:
+
+- default settings and `mergeSettings` (garbage input, migrations, validation);
+- per-game billing, count limits, mode switching;
+- timed billing: block rounding, minimum 1 block, pause/resume/finish, "started earlier" (0 to 600 and out of range), `adjustTime` limits;
+- **pay upfront**: multiples of 5 only (reject 0, 3, 7, 12, 2.5, negatives, empty), minute conversion for PS5 FC27, PS4 FC27 and GTA 6 (exact milliseconds), accumulating payments, alert time equals paid time, overtime blocks, bill = prepaid + overtime, finishing early bills the prepaid amount, undo removes the matching deposit;
+- deposits (add, set total, undo, remove, refund and due);
+- loser pays (rules, blocking of plain +/−, totals, player management limits);
+- move and join (timers paused, merge of lines with equal and different prices, players, deposits, logs, auto-start);
+- finish (discard empty, completed totals, paid/unpaid);
+- corrections and audit trail (reason required, diffs);
+- reports (ranges, Monday week, collected vs unpaid, by station/game);
+- backup export/import validation;
+- alerts (`dueAlerts`, `alerted` reset on adjust, `sessionAlarm`);
+- ERP: value conversion round trip, `push` with a **simulated Firestore** (append, id de-duplication, deleted ids, wallet check, optimistic-lock conflict and retry, wallet balances untouched), `erpDelta` and `erpIssues`.
+
+## 17. README
+
+Write `README.txt` with: install as a website (any HTTPS static host, then Chrome → Install app), try on a computer (`python3 -m http.server 8000`), ERP setup steps, building the APK on GitHub, allowing notifications and exact alarms, battery "Unrestricted", choosing the alert sound, the floating bubble setup, home-screen shortcuts, updating the app, and the note that the APK keeps its own data separate from the website version (move data with Backup).
+
+## 18. DEFINITION OF DONE
+
+1. Every file in section 3 exists and is complete.
+2. `node tests.js` passes with no failures.
+3. Opening `index.html` through a local server works fully offline after the first load.
+4. All behaviour in sections 4 to 14 matches this spec exactly, including the pay-upfront rules (section 7), the bubble (section 10), "Started earlier" as a single custom input only in the main app (section 9.4), and the phone-ringtone alert sound (section 8.1).
+5. No real credentials appear anywhere in the code.
+6. Finish by summarising what you built, the test result, and anything you could not verify (for example the native Java code, which must be tested on a real phone).

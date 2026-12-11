@@ -1,0 +1,2932 @@
+(function () {
+  'use strict';
+
+  var Core = window.Core;
+  var DB = window.DB;
+  var ERP = window.ERP;
+
+  var state = null;
+  var tab = 'home'; // 'home' | 'reports' | 'history' | 'settings'
+  var queue = Promise.resolve();
+
+  // UI state
+  var quickOpen = localStorage.getItem('pz-quick') !== '0';
+  var selectedAct = {};      // stationId -> activityId
+  var activeStationSheet = null; // { stId, type, aid?, extraKey? }
+  var prepayDraft = {};      // itemKey -> { amount, paidMin }
+  var prepayInputs = {};     // itemKey -> string
+  var earlierInputs = {};    // itemKey -> string
+  var adjustInputs = {};     // itemKey -> string
+  var extraInputs = {};      // stationId -> string
+  var depositInputs = {};    // stationId -> { add: '', set: '' }
+  var playerInputs = {};     // stationId -> string
+  var selectedWallet = {};   // stationId -> walletId
+
+  // Reports UI state
+  var reportKind = 'day';
+  var reportDate = Core.formatDateInput(Date.now());
+  var reportFrom = reportDate;
+  var reportTo = reportDate;
+
+  // History UI state
+  var historyFilter = 'all'; // 'all' | 'unpaid'
+  var historyLimit = 40;
+  var activeSheetSessionId = null;
+  var correctMode = false;
+
+  // Alerts & Timers state
+  var repeats = {};          // rKey -> { last, count }
+  var silencedAlarms = {};   // rKey -> true
+  var prevBlocks = {};       // itemKey -> blocks
+  var wakeLock = null;
+  var tickTimer = null;
+  var audioCtx = null;
+  var customSoundObj = null; // { name, dataUrl }
+
+  // Bubble UI state
+  var bubblePanelOpen = false;
+  var bubbleActIdx = {};     // stationId -> activity index
+  var bubbleAdjustInputs = {}; // stationId -> string
+
+  // PWA / ERP runtime state
+  var deferredInstallPrompt = null;
+  var erpStatus = { state: 'idle', msg: '' }; // 'idle' | 'syncing' | 'ok' | 'err'
+  var toastTimer = null;
+  var swHadController = !!(navigator.serviceWorker && navigator.serviceWorker.controller);
+
+  // Capacitor native plugins
+  function getPlugins() {
+    if (window.Capacitor && window.Capacitor.Plugins) {
+      return window.Capacitor.Plugins;
+    }
+    return {};
+  }
+
+  function isNative() {
+    return !!(window.Capacitor && typeof window.Capacitor.isNativePlatform === 'function' && window.Capacitor.isNativePlatform());
+  }
+
+  function esc(str) {
+    return String(str == null ? '' : str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function toast(msg, isError, duration) {
+    var el = document.getElementById('toast');
+    if (!el) return;
+    el.textContent = msg;
+    el.className = 'toast' + (isError ? ' error' : '');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () {
+      el.classList.add('hidden');
+    }, duration || (isError ? 4000 : 2800));
+  }
+
+  function enqueue(fn) {
+    var next = queue.then(async function () {
+      try {
+        await fn();
+      } catch (err) {
+        toast(err && err.message ? err.message : String(err), true);
+      }
+    });
+    queue = next.catch(function () {});
+    return next;
+  }
+
+  async function flushDirty() {
+    var dirty = Core.takeDirty(state);
+    for (var i = 0; i < dirty.put.length; i++) {
+      var s = Core.findSession(state, dirty.put[i]);
+      if (s) await DB.putSession(s);
+    }
+    for (var j = 0; j < dirty.del.length; j++) {
+      await DB.deleteSession(dirty.del[j]);
+    }
+  }
+
+  function isUserTyping() {
+    var ae = document.activeElement;
+    if (!ae) return false;
+    var tag = ae.tagName;
+    return (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT');
+  }
+
+  function redrawIfIdle() {
+    if (!isUserTyping()) {
+      render();
+    }
+  }
+
+  // ---- Audio & Alarms ----
+  function getAudioCtx() {
+    if (!audioCtx && (window.AudioContext || window.webkitAudioContext)) {
+      var Ctx = window.AudioContext || window.webkitAudioContext;
+      audioCtx = new Ctx();
+    }
+    if (audioCtx && audioCtx.state === 'suspended') {
+      audioCtx.resume().catch(function () {});
+    }
+    return audioCtx;
+  }
+
+  function playBeepPattern(freqs, stepSec, durationSec) {
+    try {
+      var ctx = getAudioCtx();
+      if (!ctx) return;
+      var t0 = ctx.currentTime;
+      for (var i = 0; i < freqs.length; i++) {
+        var osc = ctx.createOscillator();
+        var gain = ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.value = freqs[i];
+        var start = t0 + i * stepSec;
+        gain.gain.setValueAtTime(0.001, start);
+        gain.gain.exponentialRampToValueAtTime(0.45, start + 0.015);
+        gain.gain.exponentialRampToValueAtTime(0.001, start + durationSec);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(start);
+        osc.stop(start + durationSec + 0.02);
+      }
+    } catch (e) {}
+  }
+
+  function playBlockBeep() {
+    if (!state.settings.sound) return;
+    playBeepPattern([660, 990], 0.14, 0.12);
+  }
+
+  function playAlertSound() {
+    if (!state.settings.sound) return;
+    var plugins = getPlugins();
+    if (plugins.LocalNotifications && isNative()) {
+      // Native channel plays the alert on Android
+      return;
+    }
+
+    var fallback = function () {
+      playBeepPattern([1046, 1568, 1046, 1568, 1046, 1568, 1046, 1568], 0.18, 0.14);
+    };
+
+    try {
+      var src = (customSoundObj && customSoundObj.dataUrl) ? customSoundObj.dataUrl : './alarm.wav';
+      var audio = new Audio(src);
+      audio.volume = 1.0;
+      var p = audio.play();
+      if (p && typeof p.catch === 'function') {
+        p.catch(fallback);
+      }
+    } catch (e) {
+      fallback();
+    }
+  }
+
+  function alarmKey(sessionId, itemKey) {
+    return sessionId + ':' + itemKey;
+  }
+
+  function stopAlarmFor(sessionId, itemKey) {
+    var k = alarmKey(sessionId, itemKey);
+    delete repeats[k];
+    silencedAlarms[k] = true;
+    cancelNativeLineAlerts(sessionId, itemKey);
+  }
+
+  function stopStationAlarms(stationId) {
+    var s = Core.activeSessionFor(state, stationId);
+    if (!s) return;
+    var now = Date.now();
+    var items = Core.alarmItems(s, now);
+    for (var i = 0; i < items.length; i++) {
+      stopAlarmFor(s.id, items[i].key);
+    }
+  }
+
+  function clearSilence(sessionId, itemKey) {
+    var k = alarmKey(sessionId, itemKey);
+    delete silencedAlarms[k];
+    delete repeats[k];
+  }
+
+  function isAlarmActive(session, item, now) {
+    if (!session || !item) return false;
+    var k = alarmKey(session.id, item.key);
+    if (silencedAlarms[k]) return false;
+    return !!(item.timer && item.timer.running && Core.timeUp(item, now));
+  }
+
+  function countAlarmStations(now) {
+    var count = 0;
+    for (var i = 0; i < state.settings.stations.length; i++) {
+      var st = state.settings.stations[i];
+      var s = Core.activeSessionFor(state, st.id);
+      if (s) {
+        var items = Core.alarmItems(s, now);
+        var hasUnsilenced = items.some(function (it) { return !silencedAlarms[alarmKey(s.id, it.key)]; });
+        if (hasUnsilenced || items.length > 0) count++;
+      }
+    }
+    return count;
+  }
+
+  async function updateWakeLock(now) {
+    if (!('wakeLock' in navigator) || !navigator.wakeLock) return;
+    var needLock = false;
+    if (document.visibilityState === 'visible') {
+      for (var i = 0; i < state.sessions.length; i++) {
+        var s = state.sessions[i];
+        if (s.status !== 'active') continue;
+        var keys = Object.keys(s.items || {});
+        for (var j = 0; j < keys.length; j++) {
+          var it = s.items[keys[j]];
+          if (it.timer && it.timer.running && Core.alertMs(it) > 0 && !it.alerted) {
+            needLock = true;
+            break;
+          }
+        }
+        if (needLock) break;
+      }
+    }
+
+    if (needLock && !wakeLock) {
+      try {
+        wakeLock = await navigator.wakeLock.request('screen');
+        wakeLock.addEventListener('release', function () { wakeLock = null; });
+      } catch (e) {}
+    } else if (!needLock && wakeLock) {
+      try { await wakeLock.release(); } catch (e) {}
+      wakeLock = null;
+    }
+  }
+
+  function checkBlockChanges(now) {
+    for (var i = 0; i < state.sessions.length; i++) {
+      var s = state.sessions[i];
+      if (s.status !== 'active') continue;
+      var keys = Object.keys(s.items || {});
+      for (var j = 0; j < keys.length; j++) {
+        var it = s.items[keys[j]];
+        if (!it.timer || !it.timer.running) continue;
+        var ch = Core.itemCharge(it, now);
+        var prev = prevBlocks[it.key];
+        if (typeof prev === 'number' && ch.blocks > prev && ch.blocks > 1) {
+          playBlockBeep();
+          toast(it.stationName + ' \u00b7 ' + it.name + ': new ' + it.interval + '-min block');
+        }
+        prevBlocks[it.key] = ch.blocks;
+      }
+    }
+  }
+
+  async function checkAlerts(now) {
+    var due = Core.dueAlerts(state, now);
+    var changed = false;
+    for (var i = 0; i < due.length; i++) {
+      var d = due[i];
+      d.item.alerted = true;
+      Core.markPut(state, d.session);
+      changed = true;
+
+      var k = alarmKey(d.session.id, d.item.key);
+      delete silencedAlarms[k];
+      repeats[k] = { last: now, count: 0 };
+
+      playAlertSound();
+      if (navigator.vibrate) {
+        try { navigator.vibrate([300, 150, 300, 150, 300]); } catch (e) {}
+      }
+      var minText = Core.formatMinutesText(d.minutes);
+      toast(d.stationName + ' \u00b7 ' + d.item.name + ': ' + minText + ' is up', false, 9000);
+
+      if (!isNative() && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+        try {
+          new Notification(d.stationName + ' \u00b7 ' + d.item.name, {
+            body: minText + ' is up',
+            icon: './icon-192.png'
+          });
+        } catch (e) {}
+      }
+    }
+
+    if (changed) {
+      await flushDirty();
+      redrawIfIdle();
+    }
+
+    // Check 60s repeats for running alerted time-up lines
+    for (var si = 0; si < state.sessions.length; si++) {
+      var s = state.sessions[si];
+      if (s.status !== 'active') continue;
+      var keys = Object.keys(s.items || {});
+      for (var ji = 0; ji < keys.length; ji++) {
+        var it = s.items[keys[ji]];
+        if (!it.timer || !it.timer.running || !it.alerted || !Core.timeUp(it, now)) continue;
+        var rk = alarmKey(s.id, it.key);
+        if (silencedAlarms[rk]) continue;
+
+        if (!repeats[rk]) {
+          // App restarted while alarm is still ringing
+          repeats[rk] = { last: now, count: 0 };
+          playAlertSound();
+          if (navigator.vibrate) {
+            try { navigator.vibrate([300, 150, 300, 150, 300]); } catch (e) {}
+          }
+        } else if (now - repeats[rk].last >= 60000 && repeats[rk].count < 30) {
+          repeats[rk].last = now;
+          repeats[rk].count += 1;
+          playAlertSound();
+          if (navigator.vibrate) {
+            try { navigator.vibrate([300, 150, 300, 150, 300]); } catch (e) {}
+          }
+        }
+      }
+    }
+
+    updateWakeLock(now);
+  }
+
+  // ---- Native Notifications & Ringtone ----
+  function stableHash(str) {
+    var h = 2166136261;
+    for (var i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return Math.abs(h | 0) % 2000000000;
+  }
+
+  var scheduledNativeIds = {};
+
+  async function cancelNativeLineAlerts(sessionId, itemKey) {
+    var plugins = getPlugins();
+    if (!plugins.LocalNotifications) return;
+    var ids = [];
+    for (var idx = 0; idx < 30; idx++) {
+      var offset = idx * 60;
+      var id = stableHash(sessionId + '|' + itemKey + '|' + offset);
+      ids.push({ id: id });
+      delete scheduledNativeIds[id];
+    }
+    try {
+      await plugins.LocalNotifications.cancel({ notifications: ids });
+    } catch (e) {}
+  }
+
+  async function syncNativeAlerts() {
+    var plugins = getPlugins();
+    if (!plugins.LocalNotifications) return;
+
+    var channelId = 'alarm-default';
+    if (plugins.Ringtone) {
+      try {
+        var chRes = await plugins.Ringtone.ensureChannel({ uri: state.settings.alertSound.uri || '' });
+        if (chRes && chRes.channelId) {
+          channelId = chRes.channelId;
+          await plugins.Ringtone.deleteOldChannels({ keep: channelId });
+        }
+      } catch (e) {}
+    }
+
+    var now = Date.now();
+    var desired = {};
+    var toSchedule = [];
+
+    for (var i = 0; i < state.sessions.length; i++) {
+      var s = state.sessions[i];
+      if (s.status !== 'active') continue;
+      var keys = Object.keys(s.items || {});
+      for (var j = 0; j < keys.length; j++) {
+        var it = s.items[keys[j]];
+        var ams = Core.alertMs(it);
+        if (!it.timer || !it.timer.running || ams <= 0 || it.alerted) continue;
+        var rk = alarmKey(s.id, it.key);
+        if (silencedAlarms[rk]) continue;
+
+        var elapsed = Core.itemMs(it, now);
+        var remain = Math.max(1000, ams - elapsed);
+        var baseAt = now + remain;
+
+        for (var idx = 0; idx < 30; idx++) {
+          var offset = idx * 60;
+          var nid = stableHash(s.id + '|' + it.key + '|' + offset);
+          desired[nid] = true;
+          toSchedule.push({
+            id: nid,
+            title: it.stationName + ' \u00b7 ' + it.name,
+            body: Core.formatMinutesText(Core.alertMin(it)) + ' is up',
+            channelId: channelId,
+            schedule: { at: new Date(baseAt + offset * 1000), allowWhileIdle: true },
+            extra: { sessionId: s.id, itemKey: it.key }
+          });
+        }
+      }
+    }
+
+    var toCancel = [];
+    var prevIds = Object.keys(scheduledNativeIds);
+    for (var p = 0; p < prevIds.length; p++) {
+      if (!desired[prevIds[p]]) {
+        toCancel.push({ id: Number(prevIds[p]) });
+      }
+    }
+
+    try {
+      if (toCancel.length > 0) {
+        await plugins.LocalNotifications.cancel({ notifications: toCancel });
+      }
+      if (toSchedule.length > 0) {
+        await plugins.LocalNotifications.schedule({ notifications: toSchedule });
+      }
+      scheduledNativeIds = desired;
+    } catch (e) {}
+  }
+
+  // ---- Floating Bubble Snapshot & Sync ----
+  function buildBubbleSnapshot(now) {
+    var out = [];
+    for (var i = 0; i < state.settings.stations.length; i++) {
+      var st = state.settings.stations[i];
+      var s = Core.activeSessionFor(state, st.id);
+      var idx = bubbleActIdx[st.id] || 0;
+      if (idx >= st.activities.length) idx = 0;
+      var act = st.activities[idx];
+      var key = st.id + ':' + act.id;
+      var it = s && s.items ? s.items[key] : null;
+
+      var mode = it ? it.mode : Core.defaultModeFor(state.settings, act);
+      var kind = mode === 'time' ? 'time' : 'game';
+      var count = it ? (it.count || 0) : 0;
+      var tStatus = it ? Core.timerStatus(it) : 'idle';
+      var elapsedMs = it ? Core.itemMs(it, now) : 0;
+      var pMs = it ? Core.prepaidMs(it) : 0;
+      var paidLeftMs = pMs > 0 ? Math.max(0, pMs - elapsedMs) : -1;
+      var alarm = s && it ? isAlarmActive(s, it, now) : false;
+      var blocked = !!(s && s.split && s.split.on && st.loserPays && act.versus && mode === 'game');
+
+      out.push({
+        id: st.id,
+        name: st.name,
+        kind: kind,
+        actId: act.id,
+        actName: act.name,
+        mode: mode,
+        count: count,
+        timerStatus: tStatus,
+        elapsedMs: elapsedMs,
+        paidLeftMs: paidLeftMs,
+        alarm: alarm,
+        blocked: blocked
+      });
+    }
+    return out;
+  }
+
+  async function syncBubble() {
+    var plugins = getPlugins();
+    var snap = buildBubbleSnapshot(Date.now());
+    if (plugins.FloatingBubble) {
+      try {
+        if (!state.settings.floatingBubble) {
+          await plugins.FloatingBubble.hide();
+          return;
+        }
+        var perm = await plugins.FloatingBubble.hasPermission();
+        if (perm && perm.granted) {
+          var shown = await plugins.FloatingBubble.isShown();
+          if (shown && shown.shown) {
+            await plugins.FloatingBubble.update({ data: JSON.stringify(snap) });
+          } else {
+            await plugins.FloatingBubble.show({ data: JSON.stringify(snap) });
+          }
+        }
+      } catch (e) {}
+    } else {
+      renderWebBubble(snap);
+    }
+  }
+
+  function handleBubbleAction(payload) {
+    if (!payload || !payload.stationId) return;
+    enqueue(async function () {
+      var now = Date.now();
+      var st = Core.findStation(state.settings, payload.stationId);
+      if (!st) return;
+      var actId = payload.actId || st.activities[0].id;
+      var s = Core.activeSessionFor(state, st.id);
+
+      if (payload.type === 'cycle') {
+        var curIdx = bubbleActIdx[st.id] || 0;
+        bubbleActIdx[st.id] = (curIdx + 1) % st.activities.length;
+      } else if (payload.type === 'inc') {
+        Core.adjustCount(state, st.id, actId, 1, now);
+      } else if (payload.type === 'dec') {
+        Core.adjustCount(state, st.id, actId, -1, now);
+      } else if (payload.type === 'timer') {
+        var item = s && s.items[st.id + ':' + actId];
+        var tStatus = item ? Core.timerStatus(item) : 'idle';
+        var actName = payload.value;
+        if (!actName) {
+          if (tStatus === 'idle') actName = 'start';
+          else if (tStatus === 'running') actName = 'pause';
+          else actName = 'resume';
+        }
+        Core.timerAction(state, st.id, actId, actName, now, 0);
+        if (actName === 'pause' && s) stopAlarmFor(s.id, st.id + ':' + actId);
+      } else if (payload.type === 'adjust') {
+        var adjVal = Number(payload.value);
+        var adjItem = s && s.items[st.id + ':' + actId];
+        var adjStatus = adjItem ? Core.timerStatus(adjItem) : 'idle';
+        if (adjStatus === 'idle' && adjVal > 0) {
+          Core.timerAction(state, st.id, actId, 'start', now, adjVal);
+        } else {
+          if (adjStatus === 'done' && adjVal > 0) {
+            Core.timerAction(state, st.id, actId, 'resume', now);
+          }
+          Core.adjustTime(state, st.id, actId, adjVal, now);
+        }
+        var adjAfterS = Core.activeSessionFor(state, st.id);
+        var adjAfterIt = adjAfterS && adjAfterS.items[st.id + ':' + actId];
+        if (adjAfterS && adjAfterIt && !adjAfterIt.alerted) {
+          clearSilence(adjAfterS.id, st.id + ':' + actId);
+        }
+      } else if (payload.type === 'stop') {
+        if (s) stopAlarmFor(s.id, st.id + ':' + actId);
+      }
+
+      await flushDirty();
+      await syncNativeAlerts();
+      await syncBubble();
+      redrawIfIdle();
+    });
+  }
+
+  // ---- Tick Loop (1s only when timer running & visible) ----
+  function anyTimerRunning() {
+    for (var i = 0; i < state.sessions.length; i++) {
+      var s = state.sessions[i];
+      if (s.status !== 'active') continue;
+      var keys = Object.keys(s.items || {});
+      for (var j = 0; j < keys.length; j++) {
+        var it = s.items[keys[j]];
+        if (it.timer && it.timer.running) return true;
+      }
+    }
+    return false;
+  }
+
+  function updateLiveElements(now) {
+    var nodes = document.querySelectorAll('[data-live]');
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      var kind = el.getAttribute('data-live');
+      var sid = el.getAttribute('data-sid');
+      var key = el.getAttribute('data-key');
+      var s = Core.findSession(state, sid);
+      if (!s) continue;
+
+      if (kind === 'station-total') {
+        el.textContent = Core.formatMoney(Core.sessionTotal(s, now), state.settings.currency);
+        continue;
+      }
+      if (kind === 'balance-line') {
+        var b = Core.balance(s, now);
+        el.textContent = 'Total ' + Core.formatMoney(b.total, state.settings.currency) +
+          ' \u00b7 Paid in advance ' + Core.formatMoney(b.deposit, state.settings.currency) +
+          (b.refund > 0 ? (' \u00b7 Give back ' + Core.formatMoney(b.refund, state.settings.currency)) : (' \u00b7 Due ' + Core.formatMoney(b.due, state.settings.currency)));
+        continue;
+      }
+      if (kind === 'balance-short') {
+        var bs = Core.balance(s, now);
+        var hasEar = el.getAttribute('data-earlier') === '1';
+        var curCode = state.settings.currency;
+        if (hasEar) {
+          el.textContent = bs.refund > 0
+            ? ('Moved+ \u00b7 Back ' + Core.formatMoney(bs.refund, curCode))
+            : ('Moved+ \u00b7 Due ' + Core.formatMoney(bs.due, curCode));
+        } else if (Core.isEmptySession(s)) {
+          el.textContent = 'Ready';
+        } else if (bs.refund > 0) {
+          el.textContent = 'Adv ' + Core.formatMoney(bs.deposit, curCode) + ' \u00b7 Back ' + Core.formatMoney(bs.refund, curCode);
+        } else {
+          el.textContent = 'Adv ' + Core.formatMoney(bs.deposit, curCode) + ' \u00b7 Due ' + Core.formatMoney(bs.due, curCode);
+        }
+        continue;
+      }
+
+      var it = s.items && s.items[key];
+      if (!it) continue;
+      var ms = Core.itemMs(it, now);
+
+      if (kind === 'clock') {
+        el.textContent = Core.formatClock(ms);
+        var cUp = Core.timeUp(it, now);
+        var cSt = Core.timerStatus(it);
+        el.classList.toggle('is-alarm', !!(cUp && cSt === 'running'));
+        el.classList.toggle('is-running', !(cUp && cSt === 'running') && cSt === 'running');
+        el.classList.toggle('is-paused', cSt === 'paused');
+      } else if (kind === 'clock-dec') {
+        var decSt = Core.timerStatus(it);
+        el.disabled = (decSt === 'idle' || ms < 60000);
+      } else if (kind === 'item-charge') {
+        el.textContent = Core.formatMoney(Core.itemCharge(it, now).total, state.settings.currency);
+      } else if (kind === 'blocks-started') {
+        var bCh = Core.itemCharge(it, now);
+        el.textContent = bCh.blocks + ' \u00d7 ' + (it.interval || state.settings.interval) + ' min started';
+      } else if (kind === 'alert-status') {
+        var ams = Core.alertMs(it);
+        if (ams <= 0) {
+          el.textContent = '';
+          el.className = 'alert-status';
+        } else if (ms >= ams) {
+          el.textContent = "Time's up +" + Core.formatClock(ms - ams);
+          el.className = 'alert-status up tabular';
+        } else if (it.timer && it.timer.running) {
+          el.textContent = 'rings in ' + Core.formatClock(ams - ms);
+          el.className = 'alert-status tabular';
+        } else {
+          el.textContent = 'limit ' + Math.round(Core.alertMin(it)) + ' min';
+          el.className = 'alert-status';
+        }
+      } else if (kind === 'alert-status-short') {
+        var ams2 = Core.alertMs(it);
+        if (ams2 <= 0) {
+          el.textContent = '\u00b1m / Alert';
+          el.classList.remove('is-over');
+        } else if (ms >= ams2) {
+          el.textContent = 'Up +' + Core.formatClock(ms - ams2);
+          el.classList.add('is-over');
+        } else if (it.timer && it.timer.running) {
+          el.textContent = 'Ring ' + Core.formatClock(ams2 - ms);
+          el.classList.remove('is-over');
+        } else {
+          el.textContent = 'Alert ' + Math.round(Core.alertMin(it)) + 'm';
+          el.classList.remove('is-over');
+        }
+      } else if (kind === 'prepaid-left') {
+        var pms = Core.prepaidMs(it);
+        if (pms > 0) {
+          if (ms > pms) {
+            el.textContent = 'Overtime +' + Core.formatClock(ms - pms);
+            el.className = 'prepay-left overtime tabular';
+          } else {
+            el.textContent = 'Time left: ' + Core.formatClock(pms - ms);
+            el.className = 'prepay-left tabular';
+          }
+        }
+      } else if (kind === 'prepaid-left-short') {
+        var pms2 = Core.prepaidMs(it);
+        if (pms2 > 0) {
+          if (ms > pms2) {
+            el.textContent = 'Over +' + Core.formatClock(ms - pms2);
+            el.classList.add('is-over');
+          } else {
+            el.textContent = 'Left ' + Core.formatClock(pms2 - ms);
+            el.classList.remove('is-over');
+          }
+        }
+      }
+    }
+  }
+
+  function ensureTickLoop() {
+    var shouldRun = document.visibilityState === 'visible' && anyTimerRunning();
+    if (shouldRun && !tickTimer) {
+      tickTimer = setInterval(function () {
+        if (document.visibilityState !== 'visible' || !anyTimerRunning()) {
+          clearInterval(tickTimer);
+          tickTimer = null;
+          return;
+        }
+        var now = Date.now();
+        updateLiveElements(now);
+        checkBlockChanges(now);
+        checkAlerts(now);
+        syncBubble();
+      }, 1000);
+    } else if (!shouldRun && tickTimer) {
+      clearInterval(tickTimer);
+      tickTimer = null;
+    }
+  }
+
+  // ---- ERP Sync ----
+  function updateHeaderPills() {
+    var titleEl = document.getElementById('headerTitle');
+    if (titleEl) {
+      var bizName = (state.settings.business || 'PlusZone').trim();
+      titleEl.textContent = bizName === 'PlusZone' ? 'PlusZone Game Counter' : (bizName + ' Game Counter');
+    }
+
+    var conn = document.getElementById('connPill');
+    if (conn) {
+      if (navigator.onLine) {
+        conn.innerHTML = '<span class="conn-dot"></span>Online';
+        conn.className = 'pill pill-conn online';
+      } else {
+        conn.innerHTML = '<span class="conn-dot"></span>Offline';
+        conn.className = 'pill pill-conn offline';
+      }
+    }
+
+    var erpPill = document.getElementById('erpPill');
+    if (erpPill) {
+      if (!state.settings.erp.enabled) {
+        erpPill.className = 'pill pill-erp hidden';
+      } else {
+        var pending = Core.erpPending(state.sessions, state.settings.erp);
+        if (!navigator.onLine) {
+          erpPill.textContent = pending.length > 0 ? ('ERP: offline (' + pending.length + ')') : 'ERP: offline';
+          erpPill.className = 'pill pill-erp warn';
+        } else if (erpStatus.state === 'err') {
+          erpPill.textContent = 'ERP: error';
+          erpPill.className = 'pill pill-erp err';
+        } else if (pending.length > 0) {
+          erpPill.textContent = 'ERP: ' + pending.length + ' waiting';
+          erpPill.className = 'pill pill-erp warn';
+        } else {
+          erpPill.textContent = 'ERP: sent';
+          erpPill.className = 'pill pill-erp ok';
+        }
+      }
+    }
+  }
+
+  async function syncErpSessions(targetSessionId) {
+    var cfg = state.settings.erp;
+    if (!cfg.enabled || !cfg.projectId || !cfg.apiKey) return;
+    if (!navigator.onLine) {
+      updateHeaderPills();
+      return;
+    }
+
+    var pending = Core.erpPending(state.sessions, cfg);
+    if (targetSessionId) {
+      pending = pending.filter(function (s) { return s.id === targetSessionId; });
+    }
+    if (pending.length === 0) {
+      erpStatus = { state: 'ok', msg: '' };
+      updateHeaderPills();
+      return;
+    }
+
+    erpStatus = { state: 'syncing', msg: '' };
+    updateHeaderPills();
+
+    try {
+      for (var i = 0; i < pending.length; i++) {
+        var s = pending[i];
+        var delta = Core.erpDelta(s);
+        if (delta <= 0) continue;
+        var prevTxIds = (s.erp && Array.isArray(s.erp.txIds)) ? s.erp.txIds.slice() : [];
+        var n = prevTxIds.length + 1;
+        var now = Date.now();
+        var item = ERP.buildTransaction(s, cfg, delta, n, now);
+        var res = await ERP.push(cfg, [item], cfg.operator, { now: now });
+        s.erp = {
+          sent: Core.erpTarget(s),
+          txIds: prevTxIds.concat(res.txIds)
+        };
+        Core.markPut(state, s);
+      }
+      await flushDirty();
+      erpStatus = { state: 'ok', msg: '' };
+      updateHeaderPills();
+      if (tab === 'history' || activeSheetSessionId) redrawIfIdle();
+    } catch (err) {
+      erpStatus = { state: 'err', msg: err && err.message ? err.message : String(err) };
+      updateHeaderPills();
+      toast(erpStatus.msg, true);
+    }
+  }
+
+  function buildPrepayPreviewHtml(stId, aid, key, stName, actName, tPrice, iv, cur, rawVal) {
+    if (rawVal === undefined || rawVal === null || String(rawVal).trim() === '') return '';
+    var num = Number(rawVal);
+    if (!Number.isFinite(num) || num <= 0 || !Number.isInteger(num) || num % 5 !== 0) {
+      return '<div class="muted-note" style="padding-top:2px;">Enter an amount in multiples of 5 birr</div>';
+    }
+    if (!tPrice || tPrice <= 0) {
+      return '<div class="muted-note" style="color:var(--red);padding-top:2px;">Time price must be greater than 0</div>';
+    }
+    var paidMin = (num / tPrice) * iv;
+    return '<div class="prepay-preview">' +
+      '<span><strong>' + num + ' ' + esc(cur) + ' = ' + esc(Core.formatMinutesText(paidMin)) + '</strong> on ' + esc(stName + ' \u00b7 ' + actName) + '</span>' +
+      '<div class="chip-row">' +
+      '<button class="btn btn-xs btn-primary" type="button" data-act="prepay-confirm" data-st="' + esc(stId) + '" data-aid="' + esc(aid) + '" data-key="' + esc(key) + '" data-amt="' + num + '" data-paid="0">Pay for ' + num + ' ' + esc(cur) + '</button>' +
+      '<button class="btn btn-xs" type="button" data-act="prepay-cancel" data-key="' + esc(key) + '">Clear</button>' +
+      '</div></div>';
+  }
+
+  // ---- Rendering ----
+  function render() {
+    if (!state) return;
+    updateHeaderPills();
+    ensureTickLoop();
+
+    var navBtns = document.querySelectorAll('.nav-btn');
+    for (var i = 0; i < navBtns.length; i++) {
+      navBtns[i].classList.toggle('active', navBtns[i].getAttribute('data-nav') === tab);
+    }
+
+    var view = document.getElementById('view');
+    if (tab === 'home') view.innerHTML = renderHome();
+    else if (tab === 'reports') view.innerHTML = renderReports();
+    else if (tab === 'history') view.innerHTML = renderHistory();
+    else if (tab === 'settings') view.innerHTML = renderSettings();
+
+    if (activeSheetSessionId || activeStationSheet) {
+      renderSheet();
+    }
+    syncBubble();
+  }
+
+  function shortActName(act) {
+    if (!act) return '';
+    if (act.id === 'fc-single') return 'Single';
+    if (act.id === 'fc-multi') return 'Multi';
+    if (act.id === 'gta6') return 'GTA 6';
+    if (act.id === 'gta5') return 'GTA 5';
+    if (act.id === 'car') return 'Car';
+    if (act.id === 'vr') return 'VR';
+    return String(act.name || act.id)
+      .replace(/^FC27\s+/i, '')
+      .replace(/Multiplayer/i, 'Multi')
+      .replace(/Single Player/i, 'Single')
+      .replace(/Simulator/i, '')
+      .replace(/Games/i, '')
+      .trim();
+  }
+
+  function moreGameLabel(act) {
+    if (!act) return '';
+    if (act.id === 'fc-single') return 'Single Player';
+    if (act.id === 'fc-multi') return 'Multiplayer';
+    if (act.id === 'gta6') return 'GTA 6';
+    if (act.id === 'gta5') return 'GTA 5';
+    if (act.id === 'car') return 'Car Simulator';
+    if (act.id === 'vr') return 'VR Games';
+    return String(act.name || act.id).replace(/^FC27\s+/i, '').trim();
+  }
+
+  function isPs5Station(st) {
+    if (!st) return false;
+    var id = String(st.id || '').toLowerCase();
+    var name = String(st.name || '').toLowerCase();
+    return id.indexOf('ps5') === 0 || name.indexOf('ps5') !== -1;
+  }
+
+  function stationVisualState(st, s, act, it, hasAlarm, now) {
+    if (hasAlarm) return 'alarm';
+    if (!s || Core.isEmptySession(s)) return 'free';
+    if (it && Core.timerStatus(it) === 'paused') return 'paused';
+    var hasRunning = false;
+    var hasPaused = false;
+    var keys = Object.keys(s.items || {});
+    for (var i = 0; i < keys.length; i++) {
+      var stIt = s.items[keys[i]];
+      var stStatus = stIt ? Core.timerStatus(stIt) : 'idle';
+      if (stStatus === 'running') hasRunning = true;
+      else if (stStatus === 'paused') hasPaused = true;
+    }
+    if (hasPaused && !hasRunning) return 'paused';
+    return isPs5Station(st) ? 'busy' : 'busy-green';
+  }
+
+  function orderedActivities(st) {
+    var list = (st.activities || []).slice();
+    list.sort(function (a, b) {
+      function rank(x) {
+        if (x.id === 'fc-single') return 0;
+        if (x.id === 'fc-multi') return 1;
+        if (x.id === 'gta6' || x.id === 'gta5') return 2;
+        if (x.id === 'car') return 3;
+        return 4;
+      }
+      return rank(a) - rank(b);
+    });
+    return list;
+  }
+
+  function stationGamesCount(st, s) {
+    if (!s || !s.items) return 0;
+    var total = 0;
+    var keys = Object.keys(s.items);
+    for (var i = 0; i < keys.length; i++) {
+      var it = s.items[keys[i]];
+      if (it && !Core.isEarlierLine(s, it) && it.stationId === st.id) {
+        total += (it.count || 0);
+      }
+    }
+    return total;
+  }
+
+  function stationExtrasSum(st, s) {
+    if (!s || !s.items) return 0;
+    var sum = 0;
+    var keys = Object.keys(s.items);
+    for (var i = 0; i < keys.length; i++) {
+      var it = s.items[keys[i]];
+      if (it && !Core.isEarlierLine(s, it) && it.stationId === st.id && it.extras) {
+        for (var j = 0; j < it.extras.length; j++) sum += it.extras[j].amount;
+      }
+    }
+    return Core.round2(sum);
+  }
+
+  var SVG_PLAY = '<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg>';
+  var SVG_PAUSE = '<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16"></rect><rect x="14" y="4" width="4" height="16"></rect></svg>';
+  var SVG_STOP = '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"></rect></svg>';
+  var SVG_CLOCK = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><polyline points="12 7 12 12 15.5 14"></polyline></svg>';
+  var SVG_BELL = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path><path d="M13.73 21a2 2 0 0 1-3.46 0"></path></svg>';
+  var SVG_SWAP = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="17 1 21 5 17 9"></polyline><path d="M3 11V9a4 4 0 0 1 4-4h14"></path><polyline points="7 23 3 19 7 15"></polyline><path d="M21 13v2a4 4 0 0 1-4 4H3"></path></svg>';
+  var SVG_CHECK = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>';
+
+  function activeActFor(st, s) {
+    var chosen = selectedAct[st.id];
+    if (chosen) {
+      var found = Core.findActivity(st, chosen);
+      if (found) return found;
+    }
+    if (s && s.items) {
+      for (var i = 0; i < st.activities.length; i++) {
+        var rAct = st.activities[i];
+        var rIt = s.items[st.id + ':' + rAct.id];
+        if (rIt && rIt.timer && rIt.timer.running) return rAct;
+      }
+    }
+    return Core.findActivity(st, 'fc-single') || st.activities[0];
+  }
+
+  function renderHome() {
+    var now = Date.now();
+    var cur = state.settings.currency;
+    var html = '';
+
+    // 1. Quick Add Bar at top (3x2 mobile, 6x1 desktop)
+    html += '<section class="quick-wrap">';
+    html += '<div class="quick-head">';
+    html += '<span class="quick-title">Quick add</span>';
+    html += '<button class="quick-toggle-btn" data-act="toggle-quick" type="button">' + (quickOpen ? 'Hide \u25b4' : 'Show \u25be') + '</button>';
+    html += '</div>';
+    if (quickOpen) {
+      html += '<div class="quick-grid">';
+      for (var q = 0; q < state.settings.stations.length; q++) {
+        var qSt = state.settings.stations[q];
+        var qSess = Core.activeSessionFor(state, qSt.id);
+        var qAct = activeActFor(qSt, qSess);
+        var qKey = qSt.id + ':' + qAct.id;
+        var qItem = qSess && qSess.items ? qSess.items[qKey] : null;
+        var qMode = qItem ? qItem.mode : Core.defaultModeFor(state.settings, qAct);
+        var qBlocked = !!(qSess && qSess.split && qSess.split.on && qSt.loserPays && qAct.versus && qMode === 'game');
+        var qAlarm = !!(qSess && qItem && isAlarmActive(qSess, qItem, now));
+        var qCount = stationGamesCount(qSt, qSess);
+        var qTStatus = qItem ? Core.timerStatus(qItem) : 'idle';
+        var qMs = qItem ? Core.itemMs(qItem, now) : 0;
+        var qIsUp = !!(qSess && qItem && Core.timeUp(qItem, now));
+        var minusDisabled = !qBlocked && (qMode === 'game' ? qCount <= 0 : (qTStatus === 'idle' || qMs < 60000));
+        var hasMultiActs = (qSt.activities && qSt.activities.length > 1);
+        var qState = stationVisualState(qSt, qSess, qAct, qItem, qAlarm, now);
+        var qClockCls = (qAlarm || (qIsUp && qTStatus === 'running')) ? ' is-alarm' : (qTStatus === 'running' ? ' is-running' : (qTStatus === 'paused' ? ' is-paused' : ''));
+
+        html += '<div class="quick-cell qcell state-' + qState + (qAlarm ? ' alarm' : '') + '">';
+        html += '<div class="quick-top">';
+        html += '<button class="quick-st" type="button" data-act="scroll-st" data-st="' + esc(qSt.id) + '">' + esc(qSt.name) + '</button>';
+        if (hasMultiActs) {
+          html += '<button class="quick-cycle" type="button" data-act="quick-cycle" data-st="' + esc(qSt.id) + '" title="Switch game">' + esc(shortActName(qAct)) + ' \u27f3</button>';
+        } else {
+          html += '<span class="quick-act-label">' + esc(shortActName(qAct)) + '</span>';
+        }
+        html += '</div>';
+        html += '<div class="quick-controls' + (qMode === 'time' ? ' is-time' : '') + '">';
+        html += '<button class="quick-btn qb minus" type="button" data-act="quick-dec" data-st="' + esc(qSt.id) + '" data-aid="' + esc(qAct.id) + '"' + (qMode === 'time' && qSess && qItem ? (' data-live="clock-dec" data-sid="' + esc(qSess.id) + '" data-key="' + esc(qKey) + '"') : '') + (minusDisabled ? ' disabled' : '') + ' aria-label="Decrease">\u2212</button>';
+        if (qMode === 'time') {
+          html += '<button class="quick-mid qn is-time tabular' + qClockCls + '" type="button" data-act="open-sheet" data-panel="timed" data-st="' + esc(qSt.id) + '" data-aid="' + esc(qAct.id) + '"' + (qSess && qItem ? (' data-live="clock" data-sid="' + esc(qSess.id) + '" data-key="' + esc(qKey) + '"') : '') + '>' + Core.formatClock(qMs) + '</button>';
+        } else if (qBlocked) {
+          html += '<button class="quick-mid qn tabular" type="button" data-act="open-sheet" data-panel="split" data-st="' + esc(qSt.id) + '" data-aid="' + esc(qAct.id) + '">' + qCount + '</button>';
+        } else {
+          html += '<button class="quick-mid qn tabular" type="button" data-act="scroll-st" data-st="' + esc(qSt.id) + '">' + qCount + '</button>';
+        }
+        html += '<button class="quick-btn qb plus' + (qMode === 'time' ? ' is-time' : '') + '" type="button" data-act="quick-inc" data-st="' + esc(qSt.id) + '" data-aid="' + esc(qAct.id) + '" aria-label="' + (qMode === 'time' ? 'Start or add 1 minute' : 'Add game') + '">+</button>';
+        html += '</div></div>';
+      }
+      html += '</div>';
+    }
+    html += '</section>';
+
+    // 2. Spacious Station Cards with unified counter & timer between - and +
+    html += '<div class="stations-grid">';
+
+    for (var i = 0; i < state.settings.stations.length; i++) {
+      var st = state.settings.stations[i];
+      var s = Core.activeSessionFor(state, st.id);
+      var empty = !s || Core.isEmptySession(s);
+      var bal = s ? Core.balance(s, now) : { total: 0, deposit: 0, due: 0, refund: 0 };
+      var hasAlarm = !!(s && Core.alarmItems(s, now).length > 0);
+      var hasActiveAlarm = !!(s && Core.alarmItems(s, now).some(function (aIt) { return !silencedAlarms[alarmKey(s.id, aIt.key)]; }));
+
+      var act = activeActFor(st, s);
+      var key = st.id + ':' + act.id;
+      var it = s && s.items ? s.items[key] : null;
+      var mode = it ? it.mode : Core.defaultModeFor(state.settings, act);
+      var gPrice = it ? it.gamePrice : act.price;
+      var tPrice = it ? it.timePrice : act.timePrice;
+      var iv = it ? it.interval : state.settings.interval;
+      var stState = stationVisualState(st, s, act, it, hasAlarm, now);
+      var exSum = stationExtrasSum(st, s);
+
+      var earlierKeys = s ? Object.keys(s.items || {}).filter(function (k) {
+        return Core.isEarlierLine(s, s.items[k]) && Core.isItemUsed(s.items[k]);
+      }) : [];
+
+      html += '<article id="card-' + esc(st.id) + '" class="card station-card state-' + stState + (hasAlarm ? ' alarm-active' : '') + '">';
+
+      // 1. Station Header
+      html += '<div class="st-head chead">';
+      html += '<div class="st-head-left">';
+      html += '<h2 class="st-name">' + esc(st.name) + '</h2>';
+      if (!empty && s) {
+        var fromTime = s.startedAt ? new Date(s.startedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+        html += '<span class="st-sess-meta sid tabular">' + esc(s.id) + (fromTime ? (' \u00b7 from ' + esc(fromTime)) : '') + '</span>';
+      }
+      html += '</div>';
+      if (stState === 'alarm') {
+        html += '<span class="st-chip alarm">Time\'s up</span>';
+      } else if (stState === 'paused') {
+        html += '<span class="st-chip paused">Paused</span>';
+      } else if (stState === 'busy') {
+        html += '<span class="st-chip busy">In use</span>';
+      } else if (stState === 'busy-green') {
+        html += '<span class="st-chip busy-green">In use</span>';
+      } else {
+        html += '<span class="st-chip free">Free</span>';
+      }
+      html += '</div>';
+
+      if (hasActiveAlarm) {
+        html += '<button class="btn red big btn-stop-alarm" type="button" data-act="stop-alarm" data-st="' + esc(st.id) + '">Stop alarm</button>';
+      }
+
+      // 2. Active Game Name + Billing Mode Toggle
+      html += '<div class="st-act-row">';
+      html += '<span class="st-act-name">' + esc(act.name) + '</span>';
+      if (act.billing === 'both') {
+        html += '<div class="seg-toggle" role="group" aria-label="Billing mode">';
+        html += '<button class="seg-btn' + (mode === 'game' ? ' active' : '') + '" type="button" data-act="set-mode" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-mode="game">Per game</button>';
+        html += '<button class="seg-btn' + (mode === 'time' ? ' active' : '') + '" type="button" data-act="set-mode" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-mode="time">Per ' + iv + ' min</button>';
+        html += '</div>';
+      } else {
+        html += '<span class="st-mode-fixed">' + (act.billing === 'time' ? ('Per ' + iv + ' min') : 'Per game') + '</span>';
+      }
+      html += '</div>';
+
+      // 3. Rate + Live Total Line
+      html += '<div class="st-rate-line tabular">';
+      if (mode === 'time') {
+        html += '<span>' + Core.formatMoney(tPrice, cur) + ' / ' + iv + ' min \u00b7 </span>';
+      } else {
+        html += '<span>' + Core.formatMoney(gPrice, cur) + ' / game \u00b7 </span>';
+      }
+      html += '<strong class="st-rate-total"' + (s ? (' data-live="station-total" data-sid="' + esc(s.id) + '"') : '') + '>' + Core.formatMoney(bal.total, cur) + '</strong>';
+      html += '</div>';
+
+      // 4. Unified 1-Counter / Timer Body
+      html += '<div class="st-body">';
+      if (mode === 'game') {
+        var count = stationGamesCount(st, s);
+        var splitOn = !!(s && s.split && s.split.on && st.loserPays && act.versus);
+
+        html += '<div class="st-game-row">';
+        html += '<div class="st-game-info"><span class="st-timer-sub">' + (count === 1 ? '1 game played' : (count + ' games played')) + '</span></div>';
+        html += '<div class="ctl st-game-counter">';
+        if (splitOn) {
+          html += '<button class="rb cap-dec" type="button" data-act="open-sheet" data-panel="split" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" aria-label="Subtract player game">\u2212</button>';
+          html += '<button class="st-mid-btn cnt tabular" type="button" data-act="open-sheet" data-panel="split" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '">' + count + '</button>';
+          html += '<button class="rb plus cap-add" type="button" data-act="open-sheet" data-panel="split" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" aria-label="Add player game">+</button>';
+        } else {
+          html += '<button class="rb cap-dec" type="button" data-act="dec" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '"' + (count <= 0 ? ' disabled' : '') + ' aria-label="Remove 1 game">\u2212</button>';
+          html += '<span class="cnt tabular">' + count + '</span>';
+          html += '<button class="rb plus cap-add" type="button" data-act="inc" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" aria-label="Add 1 game">+</button>';
+        }
+        html += '</div>';
+        html += '</div>';
+
+        if (st.loserPays && act.versus) {
+          html += '<div class="st-pill-row">';
+          html += '<div class="seg-toggle seg-sm" role="group" aria-label="Split mode">';
+          html += '<button class="seg-btn' + (!splitOn ? ' active' : '') + '" type="button" data-act="toggle-split" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-on="0">Shared</button>';
+          html += '<button class="seg-btn' + (splitOn ? ' active' : '') + '" type="button" data-act="toggle-split" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-on="1">Loser pays</button>';
+          html += '</div>';
+          if (splitOn) {
+            html += '<button class="pill-choice cap-game" type="button" data-act="open-sheet" data-panel="split" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '">Assign player scores</button>';
+          }
+          html += '</div>';
+        }
+      } else {
+        var tStatus = it ? Core.timerStatus(it) : 'idle';
+        var ms = it ? Core.itemMs(it, now) : 0;
+        var ams = it ? Core.alertMs(it) : 0;
+        var pMs = it ? Core.prepaidMs(it) : 0;
+        var isUp = !!(s && it && Core.timeUp(it, now));
+        var blocksCount = it ? Core.itemCharge(it, now).blocks : 0;
+        var tMinusDisabled = (tStatus === 'idle' || ms < 60000);
+        var clockCls = (hasAlarm || (isUp && tStatus === 'running')) ? ' is-alarm' : (tStatus === 'running' ? ' is-running' : (tStatus === 'paused' ? ' is-paused' : ''));
+
+        html += '<div class="st-timer-main head">';
+        html += '<div class="ctl timer-ctl">';
+        html += '<button class="rb btn-ctl cap-dec" type="button" data-act="t-adj" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-min="-1"' + (s && it ? (' data-live="clock-dec" data-sid="' + esc(s.id) + '" data-key="' + esc(key) + '"') : '') + (tMinusDisabled ? ' disabled' : '') + ' aria-label="Subtract 1 minute">\u2212</button>';
+        html += '<button class="st-clock-text clock tabular' + clockCls + '" type="button" data-act="open-sheet" data-panel="timed" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '"' + (s && it ? (' data-live="clock" data-sid="' + esc(s.id) + '" data-key="' + esc(key) + '"') : '') + ' title="Open timer details">' + Core.formatClock(ms) + '</button>';
+        html += '<button class="rb plus btn-ctl primary cap-add" type="button" data-act="t-clock-inc" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" aria-label="Add 1 minute">+</button>';
+        html += '</div>';
+        html += '<div class="st-timer-btns tbtns">';
+        if (tStatus === 'idle') {
+          html += '<button class="btn-cap btn-start-green" type="button" data-act="t-start" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '"><span>Start</span></button>';
+        } else if (tStatus === 'running') {
+          html += '<button class="btn-cap btn-pause-blue" type="button" data-act="t-pause" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '">' + SVG_PAUSE + '<span>Pause</span></button>';
+          html += '<button class="btn-cap btn-stop-timer" type="button" data-act="t-finish" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '">' + SVG_STOP + '<span>Stop</span></button>';
+        } else {
+          html += '<button class="btn-cap btn-start-green" type="button" data-act="t-resume" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '">' + SVG_PLAY + '<span>Resume</span></button>';
+          html += '<button class="btn-cap btn-stop-timer" type="button" data-act="t-finish" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '">' + SVG_STOP + '<span>Stop</span></button>';
+        }
+        html += '</div></div>';
+        html += '<div class="st-timer-sub-row">';
+        html += '<span class="st-timer-sub tabular"' + (s && it ? (' data-live="blocks-started" data-sid="' + esc(s.id) + '" data-key="' + esc(key) + '"') : '') + '>' + blocksCount + ' \u00d7 ' + iv + ' min started</span>';
+        if (pMs > 0 && s && it) {
+          if (ms > pMs) {
+            html += '<span class="prepay-left overtime tabular" data-live="prepaid-left" data-sid="' + esc(s.id) + '" data-key="' + esc(key) + '">Overtime +' + Core.formatClock(ms - pMs) + '</span>';
+          } else {
+            html += '<span class="prepay-left tabular" data-live="prepaid-left" data-sid="' + esc(s.id) + '" data-key="' + esc(key) + '">Time left: ' + Core.formatClock(pMs - ms) + '</span>';
+          }
+        }
+        html += '</div>';
+
+        if (tStatus === 'idle') {
+          html += '<div class="st-pill-row">';
+          html += '<label class="st-row-label" for="card-se-' + esc(key) + '">Started earlier</label>';
+          html += '<input id="card-se-' + esc(key) + '" class="input-pill-num input-earlier cap-time-input" type="number" inputmode="numeric" min="0" max="600" placeholder="minutes ago" data-bind="earlier-input" data-key="' + esc(key) + '" value="' + esc(earlierInputs[key] || '') + '" />';
+          html += '<span class="st-row-unit">min ago</span>';
+          html += '<button class="btn sm btn-cap-sm btn-start-green" type="button" data-act="t-start-earlier" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-key="' + esc(key) + '">Start</button>';
+          html += '</div>';
+        } else {
+          html += '<div class="st-pill-row">';
+          html += '<span class="st-row-label">Adjust time</span>';
+          html += '<button class="btn pale sm btn-adj" type="button" data-act="t-adj" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-min="-1">\u22121</button>';
+          html += '<button class="btn pale sm btn-adj" type="button" data-act="t-adj" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-min="1">+1</button>';
+          html += '<button class="btn pale sm btn-adj" type="button" data-act="t-adj" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-min="5">+5</button>';
+          html += '<input class="input-pill-num input-adj" type="number" inputmode="numeric" placeholder="\u00b1 min" data-bind="adj-input" data-key="' + esc(key) + '" value="' + esc(adjustInputs[key] || '') + '" />';
+          html += '<button class="btn sm btn-cap-sm btn-start-green" type="button" data-act="t-adj-custom" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-key="' + esc(key) + '">Apply</button>';
+          html += '</div>';
+        }
+
+        var limitVal = it && it.limitMin > 0 ? String(it.limitMin) : '';
+        html += '<div class="st-pill-row limit-row">';
+        html += '<label class="st-row-label" for="card-al-' + esc(key) + '">Alert at</label>';
+        html += '<button class="pbtn pbtn-step" type="button" data-act="limit-step" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-delta="-1" aria-label="Decrease alert minutes">\u2212</button>';
+        html += '<input id="card-al-' + esc(key) + '" class="input-pill-num input-alert cap-alert-input" type="number" inputmode="numeric" min="0" max="600" placeholder="min" data-act="limit-input" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" value="' + esc(limitVal) + '" />';
+        html += '<button class="pbtn pbtn-step" type="button" data-act="limit-step" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-delta="1" aria-label="Increase alert minutes">+</button>';
+        html += '<span class="st-row-unit">min</span>';
+        if (ams > 0 && s && it) {
+          var stText = ms >= ams ? ("Time's up +" + Core.formatClock(ms - ams)) : (tStatus === 'running' ? ('rings in ' + Core.formatClock(ams - ms)) : ('limit ' + Math.round(Core.alertMin(it)) + ' min'));
+          html += '<span class="alert-status limtxt' + (ms >= ams ? ' up' : '') + ' tabular" data-live="alert-status" data-sid="' + esc(s.id) + '" data-key="' + esc(key) + '">' + esc(stText) + '</span>';
+        }
+        html += '</div>';
+      }
+      html += '</div>'; // st-body
+
+      // 5. Switch Game + Money Actions flowing together below hairline divider
+      var acts = orderedActivities(st);
+      var otherActs = acts.filter(function (a) { return a.id !== act.id; });
+      html += '<div class="st-actions-wrap">';
+      if (otherActs.length > 0) {
+        html += '<span class="st-row-label">Switch game</span>';
+        for (var g = 0; g < otherActs.length; g++) {
+          var gAct = otherActs[g];
+          html += '<button class="pill-choice cap-game" type="button" data-act="switch-act" data-st="' + esc(st.id) + '" data-aid="' + esc(gAct.id) + '">' + esc(moreGameLabel(gAct)) + '</button>';
+        }
+      }
+      if (mode === 'time') {
+        html += '<button class="pill-action-birr-time" type="button" data-act="open-sheet" data-panel="timed" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '">' + SVG_CLOCK + '<span>Pay for birr</span></button>';
+      }
+      html += '<button class="pill-action-extra" type="button" data-act="open-sheet" data-panel="extra" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '">' + (exSum > 0 ? ('Add birr (' + exSum + ')') : 'Add birr') + '</button>';
+      html += '<button class="pill-action-deposit" type="button" data-act="open-sheet" data-panel="deposit" data-st="' + esc(st.id) + '">' + (bal.deposit > 0 ? ('Deposit (' + Core.formatMoney(bal.deposit, cur) + ')') : 'Deposit') + '</button>';
+      html += '</div>';
+
+      // 6. Session Footer (Transfer & Checkout, shown when occupied, deposit present, or moved items present)
+      if (!empty || bal.deposit > 0 || earlierKeys.length > 0) {
+        html += '<div class="st-foot">';
+        if (earlierKeys.length > 0) {
+          var earBalText = bal.refund > 0
+            ? ('Moved+ \u00b7 Back ' + Core.formatMoney(bal.refund, cur))
+            : ('Moved+ \u00b7 Due ' + Core.formatMoney(bal.due, cur));
+          html += '<button class="st-bal-btn tabular" type="button" data-act="open-sheet" data-panel="earlier" data-st="' + esc(st.id) + '"' + (s ? (' data-live="balance-short" data-earlier="1" data-sid="' + esc(s.id) + '"') : '') + '>' + esc(earBalText) + '</button>';
+        } else {
+          var balText = 'Total ' + Core.formatMoney(bal.total, cur) +
+            ' \u00b7 Paid in advance ' + Core.formatMoney(bal.deposit, cur) +
+            (bal.refund > 0 ? (' \u00b7 Give back ' + Core.formatMoney(bal.refund, cur)) : (' \u00b7 Due ' + Core.formatMoney(bal.due, cur)));
+          html += '<div class="st-bal tabular"' + (s ? (' data-live="balance-line" data-sid="' + esc(s.id) + '"') : '') + '>' + esc(balText) + '</div>';
+        }
+        html += '<div class="st-foot-btns">';
+        html += '<button class="btn-foot cap-move" type="button" data-act="open-sheet" data-panel="move" data-st="' + esc(st.id) + '"' + (empty ? ' disabled' : '') + '>' + SVG_SWAP + '<span>Move</span></button>';
+        html += '<button class="btn-foot cap-finish" type="button" data-act="open-sheet" data-panel="finish" data-st="' + esc(st.id) + '">' + SVG_CHECK + '<span>Finish session</span></button>';
+        html += '</div>';
+        html += '</div>';
+      }
+
+      html += '</article>';
+    }
+
+    html += '</div>';
+    return html;
+  }
+
+  function renderStationSheet(pan) {
+    var cur = state.settings.currency;
+    var now = Date.now();
+    var st = Core.findStation(state.settings, pan.stId);
+    if (!st) return '<div class="muted-note">Station not found</div>';
+
+    var s = Core.activeSessionFor(state, st.id);
+    var bal = s ? Core.balance(s, now) : { total: 0, deposit: 0, due: 0, refund: 0 };
+    var act = pan.aid ? Core.findActivity(st, pan.aid) : activeActFor(st, s);
+    if (!act) act = st.activities[0];
+    var key = st.id + ':' + act.id;
+    var it = s && s.items ? s.items[key] : null;
+    var mode = it ? it.mode : Core.defaultModeFor(state.settings, act);
+    var tPrice = it ? it.timePrice : act.timePrice;
+    var iv = it ? it.interval : state.settings.interval;
+    var ch = it ? Core.itemCharge(it, now) : { total: 0, ms: 0, games: 0 };
+
+    var html = '<div class="sheet-head">';
+    html += '<div style="display:flex;align-items:center;gap:8px;min-width:0;"><strong>' + esc(st.name) + '</strong><span class="st-total tabular"' + (s ? (' data-live="station-total" data-sid="' + esc(s.id) + '"') : '') + '>' + Core.formatMoney(bal.total, cur) + '</span></div>';
+    html += '<button class="btn-close-x" type="button" data-act="close-sheet" aria-label="Close">\u00d7</button>';
+    html += '</div>';
+
+    if (pan.type === 'timed') {
+      var tStatus = it ? Core.timerStatus(it) : 'idle';
+      var ms = it ? Core.itemMs(it, now) : 0;
+      var isUp = s && it ? Core.timeUp(it, now) : false;
+      var ams = it ? Core.alertMs(it) : 0;
+      var pMs = it ? Core.prepaidMs(it) : 0;
+      var hasActiveAlarm = !!(s && it && isAlarmActive(s, it, now));
+
+      html += '<div class="act-top">';
+      html += '<div class="act-info"><span class="act-name">' + esc(act.name) + '</span><span class="act-price">' + Core.formatMoney(tPrice, cur) + ' / ' + iv + ' min</span></div>';
+      html += '<span class="act-charge tabular"' + (s && it ? (' data-live="item-charge" data-sid="' + esc(s.id) + '" data-key="' + esc(key) + '"') : '') + '>' + Core.formatMoney(ch.total, cur) + '</span>';
+      html += '</div>';
+
+      if (hasActiveAlarm) {
+        html += '<div class="alarm-banner"><span class="alarm-banner-text">TIME\'S UP</span><button class="btn btn-danger btn-sm" type="button" data-act="stop-alarm" data-st="' + esc(st.id) + '">Stop alarm</button></div>';
+      }
+
+      html += '<div class="timer-box' + (isUp && tStatus === 'running' ? ' timeup' : '') + '">';
+      var shMinusDis = (tStatus === 'idle' || ms < 60000);
+      var shClockCls = (isUp && tStatus === 'running') ? ' is-alarm' : (tStatus === 'running' ? ' is-running' : (tStatus === 'paused' ? ' is-paused' : ''));
+      html += '<div class="timer-main">';
+      html += '<div class="ctl timer-ctl">';
+      html += '<button class="rb" type="button" data-act="t-adj" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-min="-1"' + (s && it ? (' data-live="clock-dec" data-sid="' + esc(s.id) + '" data-key="' + esc(key) + '"') : '') + (shMinusDis ? ' disabled' : '') + ' aria-label="Subtract 1 minute">\u2212</button>';
+      html += '<span class="timer-clock st-clock-text tabular' + shClockCls + '"' + (s && it ? (' data-live="clock" data-sid="' + esc(s.id) + '" data-key="' + esc(key) + '"') : '') + '>' + Core.formatClock(ms) + '</span>';
+      html += '<button class="rb plus" type="button" data-act="t-clock-inc" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" aria-label="Add 1 minute">+</button>';
+      html += '</div>';
+      html += '<div class="timer-btns">';
+      if (tStatus === 'idle') {
+        html += '<button class="btn btn-sm btn-primary" type="button" data-act="t-start" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '">Start</button>';
+      } else if (tStatus === 'running') {
+        html += '<button class="btn btn-sm btn-blue" type="button" data-act="t-pause" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '">Pause</button>';
+        html += '<button class="btn btn-sm" type="button" data-act="t-finish" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '">Stop</button>';
+      } else if (tStatus === 'paused') {
+        html += '<button class="btn btn-sm btn-primary" type="button" data-act="t-resume" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '">Resume</button>';
+        html += '<button class="btn btn-sm" type="button" data-act="t-finish" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '">Stop</button>';
+      } else {
+        html += '<button class="btn btn-sm btn-primary" type="button" data-act="t-resume" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '">Resume</button>';
+      }
+      html += '</div></div>';
+
+      if (tStatus === 'idle') {
+        html += '<div class="started-earlier">';
+        html += '<label for="se-' + esc(key) + '">Started earlier</label>';
+        html += '<input id="se-' + esc(key) + '" class="input input-sm" type="number" inputmode="numeric" min="0" max="600" placeholder="min ago" data-bind="earlier-input" data-key="' + esc(key) + '" value="' + esc(earlierInputs[key] || '') + '" />';
+        html += '<button class="btn btn-sm btn-soft" type="button" data-act="t-start-earlier" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-key="' + esc(key) + '">Start</button>';
+        html += '</div>';
+      }
+
+      var limitVal = it && it.limitMin > 0 ? String(it.limitMin) : '';
+      html += '<div class="alert-row">';
+      html += '<span style="font-weight:600;color:var(--muted);">Alert at</span>';
+      html += '<button class="btn btn-xs" type="button" data-act="limit-step" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-delta="-1">\u22121</button>';
+      html += '<input class="input input-sm" type="number" inputmode="numeric" min="0" max="600" placeholder="min" data-act="limit-input" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" value="' + esc(limitVal) + '" />';
+      html += '<button class="btn btn-xs" type="button" data-act="limit-step" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-delta="1">+1</button>';
+      if (ams > 0 && it) {
+        var stText = ms >= ams ? ("Time's up +" + Core.formatClock(ms - ams)) : (tStatus === 'running' ? ('rings in ' + Core.formatClock(ams - ms)) : ('limit ' + Math.round(Core.alertMin(it)) + ' min'));
+        html += '<span class="alert-status' + (ms >= ams ? ' up' : '') + ' tabular" data-live="alert-status" data-sid="' + esc(s.id) + '" data-key="' + esc(key) + '">' + esc(stText) + '</span>';
+      }
+      html += '</div>';
+
+      if (tStatus !== 'idle') {
+        html += '<div class="adjust-row">';
+        html += '<button class="btn btn-xs" type="button" data-act="t-adj" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-min="-1">\u22121m</button>';
+        html += '<button class="btn btn-xs" type="button" data-act="t-adj" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-min="1">+1m</button>';
+        html += '<button class="btn btn-xs" type="button" data-act="t-adj" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-min="5">+5m</button>';
+        html += '<input class="input input-sm" type="number" inputmode="numeric" placeholder="\u00b1min" data-bind="adj-input" data-key="' + esc(key) + '" value="' + esc(adjustInputs[key] || '') + '" />';
+        html += '<button class="btn btn-xs btn-soft" type="button" data-act="t-adj-custom" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-key="' + esc(key) + '">Apply</button>';
+        html += '</div>';
+      }
+
+      html += '<div class="prepay-box">';
+      html += '<div class="prepay-head">';
+      html += '<span class="prepay-title">Pay for birr</span>';
+      if (pMs > 0 && s && it) {
+        if (ms > pMs) {
+          html += '<span class="prepay-left overtime tabular" data-live="prepaid-left" data-sid="' + esc(s.id) + '" data-key="' + esc(key) + '">Overtime +' + Core.formatClock(ms - pMs) + '</span>';
+        } else {
+          html += '<span class="prepay-left tabular" data-live="prepaid-left" data-sid="' + esc(s.id) + '" data-key="' + esc(key) + '">Time left: ' + Core.formatClock(pMs - ms) + '</span>';
+        }
+      }
+      html += '</div>';
+
+      html += '<div class="chip-row">';
+      var pPresets = [5, 10, 20, 50, 100];
+      for (var pp = 0; pp < pPresets.length; pp++) {
+        html += '<button class="btn btn-xs" type="button" data-act="prepay-preview" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-key="' + esc(key) + '" data-amt="' + pPresets[pp] + '">' + pPresets[pp] + '</button>';
+      }
+      html += '<input class="input input-sm" type="number" step="5" inputmode="numeric" placeholder="' + esc(cur) + '" data-bind="prepay-input" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-key="' + esc(key) + '" value="' + esc(prepayInputs[key] || '') + '" />';
+      html += '<button class="btn btn-xs btn-primary" type="button" data-act="prepay-add-btn" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-key="' + esc(key) + '">Pay for birr</button>';
+      html += '</div>';
+
+      html += '<div data-prepay-live="' + esc(key) + '">' + buildPrepayPreviewHtml(st.id, act.id, key, st.name, act.name, tPrice, iv, cur, prepayInputs[key]) + '</div>';
+
+      if (it && it.prepaid && it.prepaid.length > 0) {
+        for (var pi2 = 0; pi2 < it.prepaid.length; pi2++) {
+          var pr = it.prepaid[pi2];
+          var prMin = (pr.amount / tPrice) * iv;
+          var prTime = new Date(pr.t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+          var isPrPaid = pr.paid !== false;
+          html += '<div class="list-item">';
+          html += '<span>' + esc(prTime) + ' \u00b7 Pay for <strong>' + pr.amount + ' ' + esc(cur) + '</strong> = ' + esc(Core.formatMinutesText(prMin)) + (isPrPaid ? ' <span class="muted-note">(paid)</span>' : '') + '</span>';
+          html += '<div class="chip-row">';
+          if (!isPrPaid) {
+            html += '<button class="btn btn-xs btn-soft" type="button" data-act="prepay-mark-paid" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-idx="' + pi2 + '">Paid</button>';
+          }
+          html += '<button class="btn btn-xs btn-ghost" type="button" data-act="prepay-undo" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-idx="' + pi2 + '">\u00d7</button>';
+          html += '</div></div>';
+        }
+      }
+      html += '</div>'; // prepay-box
+      html += '</div>'; // timer-box
+    } else if (pan.type === 'split') {
+      var splitOn = !!(s && s.split && s.split.on && st.loserPays && act.versus);
+      html += '<div class="act-top"><span class="act-name">' + esc(act.name) + ' \u00b7 Loser pays</span>';
+      html += '<div class="seg-toggle">';
+      html += '<button class="seg-btn' + (!splitOn ? ' active' : '') + '" type="button" data-act="toggle-split" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-on="0">Shared</button>';
+      html += '<button class="seg-btn' + (splitOn ? ' active' : '') + '" type="button" data-act="toggle-split" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-on="1">Loser pays</button>';
+      html += '</div></div>';
+
+      if (splitOn && s && s.split) {
+        var pTots = Core.playerTotals(s, now);
+        html += '<div class="split-box">';
+        for (var pi = 0; pi < pTots.players.length; pi++) {
+          var pl = pTots.players[pi];
+          var pGames = (it && it.byPlayer && it.byPlayer[pl.id]) || 0;
+          html += '<div class="player-row">';
+          html += '<button class="player-name-btn" type="button" data-act="rename-player" data-st="' + esc(st.id) + '" data-pid="' + esc(pl.id) + '">' + esc(pl.name) + ' <span class="muted-note">(' + Core.formatMoney(pl.amount, cur) + ')</span></button>';
+          html += '<div class="counter-group">';
+          html += '<button class="btn btn-xs" type="button" data-act="p-dec" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-pid="' + esc(pl.id) + '"' + (pGames <= 0 ? ' disabled' : '') + '>\u2212</button>';
+          html += '<span class="tabular" style="min-width:24px;text-align:center;font-weight:700;">' + pGames + '</span>';
+          html += '<button class="btn btn-xs btn-primary" type="button" data-act="p-inc" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-pid="' + esc(pl.id) + '">+</button>';
+          if (pTots.players.length > 2 && pl.games === 0) {
+            html += '<button class="btn btn-xs btn-ghost" type="button" data-act="rm-player" data-st="' + esc(st.id) + '" data-pid="' + esc(pl.id) + '">\u00d7</button>';
+          }
+          html += '</div></div>';
+        }
+        if (pTots.players.length < 6) {
+          html += '<div class="chip-row" style="margin-top:4px;">';
+          html += '<input class="input" style="flex:1;min-width:120px;" type="text" maxlength="16" placeholder="Player name" data-bind="player-input" data-st="' + esc(st.id) + '" value="' + esc(playerInputs[st.id] || '') + '" />';
+          html += '<button class="btn btn-sm btn-soft" type="button" data-act="add-player" data-st="' + esc(st.id) + '">+ Add player</button>';
+          html += '</div>';
+        }
+        html += '</div>';
+      } else {
+        html += '<div class="muted-note">Switch to Loser pays above to assign games per player.</div>';
+      }
+    } else if (pan.type === 'extra') {
+      var targetAct = act;
+      var targetMode = mode;
+      var gameActs = st.activities.filter(function (a) {
+        var xIt = s && s.items ? s.items[st.id + ':' + a.id] : null;
+        return (xIt ? xIt.mode : Core.defaultModeFor(state.settings, a)) === 'game';
+      });
+      if (targetMode !== 'game' && gameActs.length > 0) {
+        targetAct = gameActs[0];
+      }
+      var targetKey = st.id + ':' + targetAct.id;
+      var targetIt = s && s.items ? s.items[targetKey] : null;
+
+      html += '<div style="font-weight:700;">Add birr (' + esc(shortActName(targetAct)) + ')</div>';
+      if (gameActs.length > 1) {
+        html += '<div class="chip-row">';
+        for (var ga = 0; ga < gameActs.length; ga++) {
+          var gA = gameActs[ga];
+          html += '<button class="btn btn-xs' + (gA.id === targetAct.id ? ' btn-primary' : '') + '" type="button" data-act="pick-extra-line" data-st="' + esc(st.id) + '" data-aid="' + esc(gA.id) + '">' + esc(shortActName(gA)) + '</button>';
+        }
+        html += '</div>';
+      }
+      html += '<div class="chip-row">';
+      for (var ea = 0; ea < state.settings.extraAmounts.length; ea++) {
+        var amt = state.settings.extraAmounts[ea];
+        html += '<button class="btn btn-sm" type="button" data-act="do-extra" data-st="' + esc(st.id) + '" data-aid="' + esc(targetAct.id) + '" data-amt="' + amt + '">+' + amt + '</button>';
+      }
+      html += '</div>';
+      html += '<div class="chip-row">';
+      html += '<input class="input" style="flex:1;" type="number" step="0.01" inputmode="decimal" placeholder="Other amount" data-bind="extra-input" data-st="' + esc(st.id) + '" value="' + esc(extraInputs[st.id] || '') + '" />';
+      html += '<button class="btn btn-sm btn-primary" type="button" data-act="do-extra-custom" data-st="' + esc(st.id) + '" data-aid="' + esc(targetAct.id) + '">Add</button>';
+      html += '</div>';
+      if (targetIt && targetIt.extras && targetIt.extras.length > 0) {
+        html += '<div class="chip-row">';
+        for (var exi = 0; exi < targetIt.extras.length; exi++) {
+          html += '<span class="pill">Extra +' + Core.formatMoney(targetIt.extras[exi].amount, cur) + ' <button type="button" class="btn-ghost" style="border:none;cursor:pointer;font-weight:800;padding:0 4px;" data-act="undo-extra" data-st="' + esc(st.id) + '" data-aid="' + esc(targetAct.id) + '" data-idx="' + exi + '">\u00d7</button></span>';
+        }
+        html += '</div>';
+      }
+    } else if (pan.type === 'deposit') {
+      html += '<div style="font-weight:700;">Deposit</div>';
+      html += '<div class="chip-row">';
+      var depQuick = [50, 100, 200, 500];
+      for (var dq = 0; dq < depQuick.length; dq++) {
+        html += '<button class="btn btn-sm" type="button" data-act="do-dep" data-st="' + esc(st.id) + '" data-amt="' + depQuick[dq] + '">+' + depQuick[dq] + '</button>';
+      }
+      html += '</div>';
+      var di = depositInputs[st.id] || { add: '', set: '' };
+      html += '<div class="chip-row">';
+      html += '<input class="input" style="flex:1;" type="number" step="0.01" inputmode="decimal" placeholder="Add another amount" data-bind="dep-add" data-st="' + esc(st.id) + '" value="' + esc(di.add || '') + '" />';
+      html += '<button class="btn btn-sm btn-primary" type="button" data-act="do-dep-custom" data-st="' + esc(st.id) + '">Add</button>';
+      html += '</div>';
+      html += '<div class="chip-row">';
+      html += '<input class="input" style="flex:1;" type="number" step="0.01" inputmode="decimal" placeholder="Paid in total" data-bind="dep-set" data-st="' + esc(st.id) + '" value="' + esc(di.set || '') + '" />';
+      html += '<button class="btn btn-sm btn-soft" type="button" data-act="do-dep-set" data-st="' + esc(st.id) + '">Set total</button>';
+      html += '</div>';
+      if (s && s.deposits && s.deposits.length > 0) {
+        for (var dp = 0; dp < s.deposits.length; dp++) {
+          var dep = s.deposits[dp];
+          html += '<div class="list-item">';
+          html += '<span>' + (dep.prepaid ? 'Pay for birr: ' : (dep.adjust ? 'Adjusted: ' : 'Deposit: ')) + '<strong>' + Core.formatMoney(dep.amount, cur) + '</strong></span>';
+          if (!dep.prepaid) {
+            html += '<button class="btn btn-xs btn-ghost" type="button" data-act="rm-dep" data-st="' + esc(st.id) + '" data-idx="' + dp + '">\u00d7</button>';
+          }
+          html += '</div>';
+        }
+      }
+    } else if (pan.type === 'move') {
+      html += '<div style="font-weight:700;">Move ' + esc(st.name) + ' to</div>';
+      html += '<div class="chip-row">';
+      for (var mi = 0; mi < state.settings.stations.length; mi++) {
+        var target = state.settings.stations[mi];
+        if (target.id === st.id) continue;
+        var ts = Core.activeSessionFor(state, target.id);
+        var tBusy = ts && !Core.isEmptySession(ts);
+        var tJoinCls = tBusy ? (isPs5Station(target) ? ' btn-amber' : ' btn-soft') : '';
+        html += '<button class="btn btn-sm' + tJoinCls + '" type="button" data-act="do-move" data-st="' + esc(st.id) + '" data-to="' + esc(target.id) + '">' + (tBusy ? ('Join ' + esc(target.name)) : esc(target.name)) + '</button>';
+      }
+      html += '</div>';
+    } else if (pan.type === 'earlier') {
+      html += '<div style="font-weight:700;">Charges from earlier station</div>';
+      var earlierKeys = s ? Object.keys(s.items || {}).filter(function (k) {
+        return Core.isEarlierLine(s, s.items[k]) && Core.isItemUsed(s.items[k]);
+      }) : [];
+      if (earlierKeys.length === 0) {
+        html += '<div class="muted-note">No moved charges.</div>';
+      } else {
+        for (var ek = 0; ek < earlierKeys.length; ek++) {
+          var eIt = s.items[earlierKeys[ek]];
+          var eCh = Core.itemCharge(eIt, now);
+          html += '<div class="list-item">';
+          html += '<span>' + esc(eIt.stationName + ' \u00b7 ' + eIt.name) + ' (' + (eIt.mode === 'game' ? (eIt.count + ' games') : Core.formatClock(eCh.ms)) + ') \u00b7 <strong>' + Core.formatMoney(eCh.total, cur) + '</strong></span>';
+          html += '<div class="chip-row">';
+          if (eIt.mode === 'game' && eIt.count > 0) {
+            html += '<button class="btn btn-xs" type="button" data-act="earlier-dec" data-st="' + esc(st.id) + '" data-key="' + esc(eIt.key) + '">\u2212</button>';
+          }
+          html += '<button class="btn btn-xs btn-ghost" type="button" data-act="earlier-rm" data-st="' + esc(st.id) + '" data-key="' + esc(eIt.key) + '">\u00d7</button>';
+          html += '</div></div>';
+        }
+      }
+    } else if (pan.type === 'finish') {
+      html += '<div style="font-weight:700;">Finish ' + esc(st.name) + '</div>';
+      if (s) {
+        var fKeys = Object.keys(s.items || {});
+        for (var fi = 0; fi < fKeys.length; fi++) {
+          var fIt = s.items[fKeys[fi]];
+          if (!Core.isItemUsed(fIt)) continue;
+          var fCh = Core.itemCharge(fIt, now);
+          html += '<div class="list-item"><span>' + esc(fIt.stationName + ' \u00b7 ' + fIt.name) + ' (' + (fIt.mode === 'game' ? (fCh.games + ' games') : Core.formatClock(fCh.ms)) + ')</span><strong class="tabular">' + Core.formatMoney(fCh.total, cur) + '</strong></div>';
+        }
+      }
+      html += '<div class="tabular" style="font-size:16px;font-weight:700;padding-top:4px;">Total: ' + Core.formatMoney(bal.total, cur) + (bal.deposit > 0 ? (' \u00b7 Paid in advance: ' + Core.formatMoney(bal.deposit, cur)) : '') + (bal.due > 0 ? (' \u00b7 Due: ' + Core.formatMoney(bal.due, cur)) : '') + '</div>';
+
+      if (state.settings.erp.enabled && state.settings.erp.wallets && state.settings.erp.wallets.length > 0) {
+        var curW = selectedWallet[st.id] || state.settings.erp.walletId || state.settings.erp.wallets[0].id;
+        html += '<div><div class="muted-note" style="margin-bottom:4px;">Money went to</div><div class="chip-row">';
+        for (var wi = 0; wi < state.settings.erp.wallets.length; wi++) {
+          var w = state.settings.erp.wallets[wi];
+          html += '<button class="btn btn-xs' + (w.id === curW ? ' btn-primary' : '') + '" type="button" data-act="pick-wallet" data-st="' + esc(st.id) + '" data-wid="' + esc(w.id) + '">' + esc(w.name) + '</button>';
+        }
+        html += '</div></div>';
+      }
+
+      html += '<div class="chip-row">';
+      if (bal.deposit >= bal.total) {
+        var finLabel = bal.refund > 0 ? ('Finish \u00b7 give back ' + Core.formatMoney(bal.refund, cur)) : 'Finish';
+        html += '<button class="btn btn-primary" type="button" data-act="do-finish" data-st="' + esc(st.id) + '" data-paid="1">' + esc(finLabel) + '</button>';
+        html += '<button class="btn" type="button" data-act="close-sheet">Keep going</button>';
+      } else {
+        html += '<button class="btn btn-primary" type="button" data-act="do-finish" data-st="' + esc(st.id) + '" data-paid="1">Paid</button>';
+        html += '<button class="btn btn-amber" type="button" data-act="do-finish" data-st="' + esc(st.id) + '" data-paid="0">Not paid yet</button>';
+        html += '<button class="btn" type="button" data-act="close-sheet">Keep going</button>';
+      }
+      html += '</div>';
+    }
+
+    return html;
+  }
+
+  function renderReports() {
+    var cur = state.settings.currency;
+    var range = Core.reportRange(reportKind, reportDate, reportFrom, reportTo, Date.now());
+    var rep = Core.buildReport(state.sessions, range.startMs, range.endMs);
+
+    var html = '<section class="card plain">';
+    html += '<div class="chip-row">';
+    var kinds = [['day', 'Day'], ['week', 'Week'], ['month', 'Month'], ['custom', 'Custom']];
+    for (var k = 0; k < kinds.length; k++) {
+      html += '<button class="btn btn-sm' + (reportKind === kinds[k][0] ? ' btn-primary' : '') + '" type="button" data-act="rep-kind" data-kind="' + kinds[k][0] + '">' + kinds[k][1] + '</button>';
+    }
+    html += '</div>';
+    html += '<div class="chip-row" style="margin-top:10px;">';
+    if (reportKind === 'custom') {
+      html += '<div class="field-row" style="flex:1;"><label>From</label><input class="input" type="date" data-act="rep-from" value="' + esc(reportFrom) + '" /></div>';
+      html += '<div class="field-row" style="flex:1;"><label>To</label><input class="input" type="date" data-act="rep-to" value="' + esc(reportTo) + '" /></div>';
+    } else {
+      html += '<div class="field-row" style="flex:1;"><label>Date</label><input class="input" type="date" data-act="rep-date" value="' + esc(reportDate) + '" /></div>';
+    }
+    html += '</div></section>';
+
+    html += '<section class="card plain kpi-hero">';
+    html += '<span class="kpi-hero-label">Collected</span>';
+    html += '<span class="kpi-big tabular">' + Core.formatMoney(rep.collected, cur) + '</span>';
+    html += '</section>';
+
+    html += '<section class="card plain">';
+    html += '<div class="kpi-grid">';
+    html += '<div class="kpi-sub"><div class="kpi-label">Not paid yet</div><div class="kpi-val tabular">' + Core.formatMoney(rep.unpaid, cur) + '</div></div>';
+    html += '<div class="kpi-sub"><div class="kpi-label">Deposits on unpaid</div><div class="kpi-val tabular">' + Core.formatMoney(rep.depositsOnUnpaid, cur) + '</div></div>';
+    html += '<div class="kpi-sub"><div class="kpi-label">Sessions</div><div class="kpi-val tabular">' + rep.count + ' <span class="muted-note">(' + rep.paidCount + ' paid / ' + rep.unpaidCount + ' unpaid)</span></div></div>';
+    html += '<div class="kpi-sub"><div class="kpi-label">Game totals</div><div class="muted-note" style="margin-top:4px;">FC27: ' + rep.games.fc.games + ' games, ' + rep.games.fc.minutes + 'm<br/>GTA: ' + rep.games.gta.games + ' games, ' + rep.games.gta.minutes + 'm<br/>Car: ' + rep.games.car.games + ' games, ' + rep.games.car.minutes + 'm<br/>VR: ' + rep.games.vr.games + ' games</div></div>';
+    html += '</div></section>';
+
+    html += renderBarsCard('By station', rep.byStation, cur);
+    html += renderBarsCard('By game', rep.byGame, cur);
+    return html;
+  }
+
+  function renderBarsCard(title, rows, cur) {
+    var html = '<section class="card plain"><h3 style="margin:0 0 8px 0;font-size:15px;">' + esc(title) + '</h3>';
+    if (rows.length === 0) {
+      html += '<div class="muted-note">No paid sessions in this range.</div>';
+    } else {
+      var max = rows[0].amount || 1;
+      for (var i = 0; i < rows.length; i++) {
+        var pct = Math.round((rows[i].amount / max) * 100);
+        html += '<div class="bar-row">';
+        html += '<div class="bar-head"><span>' + esc(rows[i].name) + '</span><span class="tabular">' + Core.formatMoney(rows[i].amount, cur) + '</span></div>';
+        html += '<div class="bar-track"><div class="bar-fill" style="width:' + pct + '%;"></div></div>';
+        html += '</div>';
+      }
+    }
+    html += '</section>';
+    return html;
+  }
+
+  function renderHistory() {
+    var cur = state.settings.currency;
+    var issues = state.settings.erp.enabled ? Core.erpIssues(state.sessions, state.settings.erp) : [];
+    var html = '';
+
+    if (issues.length > 0) {
+      html += '<div class="warn-box">ERP sync warning: the following sessions were lowered after sending and must be adjusted by hand in the ERP: <strong>' +
+        issues.map(function (s) { return esc(s.id); }).join(', ') + '</strong></div>';
+    }
+
+    html += '<section class="card plain"><div class="chip-row">';
+    html += '<button class="btn btn-sm' + (historyFilter === 'all' ? ' btn-primary' : '') + '" type="button" data-act="hist-filter" data-val="all">All sessions</button>';
+    html += '<button class="btn btn-sm' + (historyFilter === 'unpaid' ? ' btn-primary' : '') + '" type="button" data-act="hist-filter" data-val="unpaid">Not paid yet</button>';
+    html += '</div></section>';
+
+    var list = state.sessions.filter(function (s) {
+      if (s.status !== 'completed') return false;
+      if (historyFilter === 'unpaid' && s.paid) return false;
+      return true;
+    }).sort(function (a, b) {
+      return (b.finishedAt || 0) - (a.finishedAt || 0);
+    });
+
+    html += '<section class="card plain" style="padding:0;">';
+    if (list.length === 0) {
+      html += '<div style="padding:16px;" class="muted-note">No completed sessions yet.</div>';
+    } else {
+      var shown = list.slice(0, historyLimit);
+      for (var i = 0; i < shown.length; i++) {
+        var s = shown[i];
+        var stNames = (s.stationsUsed || []).map(function (x) { return x.name; }).join(', ') || s.stationId;
+        var summary = Core.sessionSummaryText(s, s.finishedAt);
+        var corrected = (s.audit || []).some(function (a) {
+          return (a.changes || []).some(function (c) { return c.field !== 'paid'; });
+        });
+        html += '<div class="history-row" data-act="open-session" data-sid="' + esc(s.id) + '">';
+        html += '<div style="min-width:0;">';
+        html += '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">';
+        html += '<strong>' + esc(s.id) + '</strong>';
+        html += '<span class="status-chip ' + (s.paid ? 'paid' : 'unpaid') + '">' + (s.paid ? 'Paid' : 'Not paid') + '</span>';
+        if (corrected) html += '<span class="muted-note">corrected</span>';
+        html += '</div>';
+        html += '<div class="muted-note" style="margin-top:2px;">' + esc(stNames + (summary ? (' \u00b7 ' + summary) : '')) + '</div>';
+        html += '</div>';
+        html += '<div class="history-amount tabular">' + Core.formatMoney(s.total, cur) + '</div>';
+        html += '</div>';
+      }
+      if (list.length > historyLimit) {
+        html += '<div style="padding:12px;text-align:center;"><button class="btn btn-sm" type="button" data-act="hist-more">Show more</button></div>';
+      }
+    }
+    html += '</section>';
+    return html;
+  }
+
+  function renderSheet() {
+    var backdrop = document.getElementById('sheetBackdrop');
+    var sheet = document.getElementById('sheet');
+    if (activeStationSheet) {
+      backdrop.classList.remove('hidden');
+      sheet.innerHTML = renderStationSheet(activeStationSheet);
+      return;
+    }
+    var s = Core.findSession(state, activeSheetSessionId);
+    if (!s) {
+      backdrop.classList.add('hidden');
+      return;
+    }
+
+    backdrop.classList.remove('hidden');
+    var cur = state.settings.currency;
+    var durMin = Math.round(Math.max(0, (s.finishedAt || Date.now()) - s.startedAt) / 60000);
+    var html = '';
+
+    html += '<div class="sheet-head">';
+    html += '<div style="display:flex;align-items:center;gap:8px;"><strong>' + esc(s.id) + '</strong><span class="status-chip ' + (s.paid ? 'paid' : 'unpaid') + '">' + (s.paid ? 'Paid' : 'Not paid') + '</span></div>';
+    html += '<button class="btn-close-x" type="button" data-act="close-sheet" aria-label="Close">\u00d7</button>';
+    html += '</div>';
+
+    html += '<div class="muted-note">' + new Date(s.startedAt).toLocaleString() + ' \u2192 ' + (s.finishedAt ? new Date(s.finishedAt).toLocaleTimeString() : '') + ' (' + durMin + ' min)</div>';
+
+    if (!correctMode) {
+      // Lines
+      var keys = Object.keys(s.items || {});
+      for (var i = 0; i < keys.length; i++) {
+        var it = s.items[keys[i]];
+        if (!Core.isItemUsed(it)) continue;
+        var ch = Core.itemCharge(it, s.finishedAt);
+        var mathParts = [];
+        if (ch.games > 0) mathParts.push(ch.games + ' \u00d7 ' + it.gamePrice);
+        if (it.timer && it.timer.started) {
+          if (ch.prepaidAmount > 0) {
+            var pMin = (ch.prepaidAmount / it.timePrice) * it.interval;
+            mathParts.push('pay for ' + ch.prepaidAmount + ' = ' + Core.formatMinutesText(pMin) + (ch.overBlocks > 0 ? (', then ' + ch.overBlocks + ' more blocks \u00d7 ' + it.timePrice) : ''));
+          } else {
+            mathParts.push(Core.formatClock(ch.ms) + ' played, ' + ch.blocks + ' \u00d7 ' + it.timePrice + ' (per ' + it.interval + ' min)');
+          }
+        }
+        if (ch.extraAmount > 0) mathParts.push('extra ' + ch.extraAmount);
+        html += '<div class="list-item"><span><strong>' + esc(it.stationName + ' \u00b7 ' + it.name) + '</strong><br/><span class="muted-note">' + esc(mathParts.join(' + ')) + '</span></span><strong class="tabular">' + Core.formatMoney(ch.total, cur) + '</strong></div>';
+      }
+
+      if (s.split && s.split.on) {
+        var pt = Core.playerTotals(s, s.finishedAt);
+        html += '<div class="panel-box"><strong style="font-size:13px;">Loser pays</strong>';
+        for (var pi = 0; pi < pt.players.length; pi++) {
+          html += '<div class="list-item"><span>' + esc(pt.players[pi].name) + ' (' + pt.players[pi].games + ')</span><span class="tabular">' + Core.formatMoney(pt.players[pi].amount, cur) + '</span></div>';
+        }
+        if (pt.shared.amount > 0) {
+          html += '<div class="list-item"><span>Shared</span><span class="tabular">' + Core.formatMoney(pt.shared.amount, cur) + '</span></div>';
+        }
+        html += '</div>';
+      }
+
+      html += '<div class="tabular" style="font-weight:700;">Total: ' + Core.formatMoney(s.total, cur) + ' \u00b7 Deposit: ' + Core.formatMoney(s.deposit, cur) + (s.refund > 0 ? (' \u00b7 Refund: ' + Core.formatMoney(s.refund, cur)) : '') + '</div>';
+
+      html += '<div class="chip-row">';
+      html += '<button class="btn btn-sm' + (s.paid ? '' : ' btn-primary') + '" type="button" data-act="sheet-paid" data-sid="' + esc(s.id) + '" data-paid="' + (s.paid ? '0' : '1') + '">' + (s.paid ? 'Mark as unpaid' : 'Mark as paid') + '</button>';
+      html += '<button class="btn btn-sm" type="button" data-act="sheet-edit-start">Correct session</button>';
+      html += '</div>';
+    } else {
+      // Correct session form
+      html += '<form id="correctForm" class="settings-group">';
+      var cKeys = Object.keys(s.items || {});
+      for (var ci = 0; ci < cKeys.length; ci++) {
+        var cit = s.items[cKeys[ci]];
+        if (!Core.isItemUsed(cit)) continue;
+        var cCh = Core.itemCharge(cit, s.finishedAt);
+        html += '<div class="panel-box"><strong>' + esc(cit.stationName + ' \u00b7 ' + cit.name) + '</strong>';
+        html += '<div class="field-row"><label>Games</label><input class="input" type="number" min="0" step="1" name="count:' + esc(cit.key) + '" value="' + (cit.count || 0) + '" /></div>';
+        if (s.split && s.split.on && s.split.players) {
+          for (var sp = 0; sp < s.split.players.length; sp++) {
+            var spl = s.split.players[sp];
+            var sg = (cit.byPlayer && cit.byPlayer[spl.id]) || 0;
+            html += '<div class="field-row"><label>' + esc(spl.name) + ' games</label><input class="input" type="number" min="0" step="1" name="player:' + esc(cit.key) + ':' + esc(spl.id) + '" value="' + sg + '" /></div>';
+          }
+        }
+        if (cit.mode === 'time' || (cit.timer && cit.timer.started)) {
+          html += '<div class="field-row"><label>Minutes</label><input class="input" type="number" min="0" step="0.1" name="min:' + esc(cit.key) + '" value="' + Core.round2(cCh.ms / 60000) + '" /></div>';
+        }
+        html += '<div class="field-row"><label>Extra birr</label><input class="input" type="number" min="0" step="0.01" name="extra:' + esc(cit.key) + '" value="' + cCh.extraAmount + '" /></div>';
+        html += '</div>';
+      }
+      html += '<div class="field-row"><label>Deposit</label><input class="input" type="number" min="0" step="0.01" name="deposit" value="' + (s.deposit || 0) + '" /></div>';
+      html += '<label class="toggle-row"><span>Paid</span><input type="checkbox" name="paid"' + (s.paid ? ' checked' : '') + ' /></label>';
+      html += '<div class="field-row"><label>Reason (required)</label><input class="input" type="text" name="reason" placeholder="Why is this being corrected?" required /></div>';
+      html += '<div class="chip-row"><button class="btn btn-primary" type="submit">Save correction</button><button class="btn" type="button" data-act="sheet-edit-cancel">Cancel</button></div>';
+      html += '</form>';
+    }
+
+    // Audit trail (open by default)
+    if (s.audit && s.audit.length > 0) {
+      html += '<details open><summary style="font-weight:700;cursor:pointer;">Audit trail (' + s.audit.length + ')</summary>';
+      for (var ai = 0; ai < s.audit.length; ai++) {
+        var a = s.audit[ai];
+        var chStr = (a.changes || []).map(function (c) { return c.field + ': ' + c.from + ' \u2192 ' + c.to; }).join(', ');
+        html += '<div class="muted-note" style="padding:4px 0;">' + new Date(a.t).toLocaleString() + ' \u2014 <strong>' + esc(a.reason) + '</strong> (' + esc(chStr) + ')</div>';
+      }
+      html += '</details>';
+    }
+
+    // Every adjustment (collapsible)
+    html += '<details><summary style="font-weight:700;cursor:pointer;">Every adjustment (' + (s.log || []).length + ')</summary>';
+    for (var li = 0; li < (s.log || []).length; li++) {
+      var l = s.log[li];
+      html += '<div class="muted-note" style="padding:2px 0;">' + new Date(l.t).toLocaleTimeString() + ' \u00b7 ' + esc(Core.logText(l)) + '</div>';
+    }
+    html += '</details>';
+
+    // ERP status
+    if (state.settings.erp.enabled) {
+      var sent = Core.erpSent(s);
+      var delta = Core.erpDelta(s);
+      html += '<div class="panel-box">';
+      html += '<div style="font-size:13px;font-weight:700;">ERP status: Sent ' + Core.formatMoney(sent, cur) + (delta > 0 ? (' \u00b7 Pending ' + Core.formatMoney(delta, cur)) : (delta < 0 ? (' \u00b7 Over-sent by ' + Core.formatMoney(-delta, cur) + ' (fix in ERP)') : ' \u00b7 Up to date')) + '</div>';
+      if (delta > 0) {
+        html += '<button class="btn btn-sm btn-primary" type="button" data-act="erp-send-one" data-sid="' + esc(s.id) + '">Send now</button>';
+      }
+      html += '</div>';
+    }
+
+    sheet.innerHTML = html;
+  }
+
+  function renderSettings() {
+    var stg = state.settings;
+    var erp = stg.erp;
+    var plugins = getPlugins();
+    var native = isNative() || !!plugins.Ringtone;
+    var html = '';
+
+    // 1. Business
+    html += '<section class="card plain settings-group"><h3 style="margin:0;">Business</h3>';
+    html += '<div class="field-row"><label>Business name</label><input class="input" type="text" data-set="business" value="' + esc(stg.business) + '" /></div>';
+    html += '<div class="field-row"><label>Currency</label><input class="input" type="text" data-set="currency" value="' + esc(stg.currency) + '" /></div>';
+    html += '<label class="toggle-row"><span>Sound on</span><input type="checkbox" data-set="sound"' + (stg.sound ? ' checked' : '') + ' /></label>';
+    html += '</section>';
+
+    // 2. Billing
+    html += '<section class="card plain settings-group"><h3 style="margin:0;">Billing</h3>';
+    html += '<label class="toggle-row"><span>Auto-start new sessions</span><input type="checkbox" data-set="autoStart"' + (stg.autoStart ? ' checked' : '') + ' /></label>';
+    html += '<div class="field-row"><label>Time block interval (minutes)</label><input class="input" type="number" min="1" step="1" data-set="interval" value="' + stg.interval + '" /></div>';
+    html += '<div class="field-row"><label>Default Car Simulator mode</label><select class="select" data-set="carMode"><option value="game"' + (stg.carMode === 'game' ? ' selected' : '') + '>Per game</option><option value="time"' + (stg.carMode === 'time' ? ' selected' : '') + '>Timed</option></select></div>';
+    html += '<div class="field-row"><label>Add birr quick buttons (comma separated, max 8)</label><input class="input" type="text" data-set="extraAmounts" value="' + esc(stg.extraAmounts.join(', ')) + '" /></div>';
+    html += '<div class="muted-note">New prices apply only to new lines, never to lines already started or completed sessions.</div>';
+    html += '</section>';
+
+    // 3. One section per station
+    for (var i = 0; i < stg.stations.length; i++) {
+      var st = stg.stations[i];
+      var hasVersus = st.activities.some(function (a) { return !!a.versus; });
+      html += '<section class="card plain settings-group"><h3 style="margin:0;">' + esc(st.name) + '</h3>';
+      html += '<div class="field-row"><label>Station name</label><input class="input" type="text" data-st-set="name" data-sidx="' + i + '" value="' + esc(st.name) + '" /></div>';
+      if (hasVersus) {
+        html += '<label class="toggle-row"><span>Offer loser pays</span><input type="checkbox" data-st-set="loserPays" data-sidx="' + i + '"' + (st.loserPays ? ' checked' : '') + ' /></label>';
+      }
+      for (var j = 0; j < st.activities.length; j++) {
+        var a = st.activities[j];
+        html += '<div class="activity-edit-grid">';
+        html += '<div class="field-row field-name"><label>Activity</label><input class="input" type="text" data-act-set="name" data-sidx="' + i + '" data-aidx="' + j + '" value="' + esc(a.name) + '" /></div>';
+        if (a.billing !== 'time') {
+          html += '<div class="field-row"><label>Per game</label><input class="input" type="number" min="0" step="0.01" data-act-set="price" data-sidx="' + i + '" data-aidx="' + j + '" value="' + a.price + '" /></div>';
+        }
+        if (a.billing !== 'game') {
+          html += '<div class="field-row"><label>Per block</label><input class="input" type="number" min="0" step="0.01" data-act-set="timePrice" data-sidx="' + i + '" data-aidx="' + j + '" value="' + a.timePrice + '" /></div>';
+        }
+        html += '</div>';
+      }
+      html += '</section>';
+    }
+
+    // 4. Alerts
+    html += '<section class="card plain settings-group">';
+    if (native) {
+      html += '<h3 style="margin:0;">Background alerts</h3>';
+      html += '<div class="muted-note">Current alert sound: <strong>' + esc(stg.alertSound.title || 'Default') + '</strong></div>';
+      html += '<div class="chip-row">';
+      html += '<button class="btn btn-sm btn-primary" type="button" data-act="allow-notif">Allow notifications &amp; exact alarms</button>';
+      html += '<button class="btn btn-sm" type="button" data-act="test-alert-10">Test alert (10 s)</button>';
+      html += '<button class="btn btn-sm" type="button" data-act="pick-ringtone">Choose alert sound</button>';
+      html += '<button class="btn btn-sm" type="button" data-act="default-ringtone">Use default</button>';
+      html += '</div>';
+      html += '<div class="muted-note">Set this app\'s battery usage to <strong>Unrestricted</strong> in Android Settings so alarms ring on time when locked.</div>';
+    } else {
+      html += '<h3 style="margin:0;">Alarm sound</h3>';
+      html += '<div class="muted-note">Current sound: <strong>' + esc(customSoundObj ? customSoundObj.name : 'Default alarm') + '</strong></div>';
+      html += '<div class="chip-row">';
+      html += '<button class="btn btn-sm btn-primary" type="button" data-act="test-web-sound">Test</button>';
+      html += '<label class="btn btn-sm" style="cursor:pointer;">Choose a sound file<input type="file" accept="audio/*" class="hidden" data-act="web-sound-file" /></label>';
+      if (customSoundObj) {
+        html += '<button class="btn btn-sm" type="button" data-act="clear-web-sound">Use default</button>';
+      }
+      html += '</div>';
+      html += '<div class="muted-note">For alarms while the phone is locked, use the Android app.</div>';
+    }
+    html += '</section>';
+
+    // 5. Floating bubble
+    html += '<section class="card plain settings-group"><h3 style="margin:0;">Floating bubble</h3>';
+    html += '<label class="toggle-row"><span>Show floating bubble</span><input type="checkbox" data-set="floatingBubble"' + (stg.floatingBubble ? ' checked' : '') + ' /></label>';
+    if (plugins.FloatingBubble) {
+      html += '<button class="btn btn-sm" type="button" data-act="bubble-perm">Allow "Display over other apps"</button>';
+    }
+    html += '</section>';
+
+    // 6. Plus Game Zone ERP
+    html += '<section class="card plain settings-group"><h3 style="margin:0;">Plus Game Zone ERP</h3>';
+    html += '<label class="toggle-row"><span>Enable ERP sync</span><input type="checkbox" data-erp-set="enabled"' + (erp.enabled ? ' checked' : '') + ' /></label>';
+    html += '<label class="toggle-row"><span>Auto-send after finishing</span><input type="checkbox" data-erp-set="auto"' + (erp.auto ? ' checked' : '') + ' /></label>';
+    html += '<div class="field-row"><label>Project ID</label><input class="input" type="text" data-erp-set="projectId" value="' + esc(erp.projectId) + '" /></div>';
+    html += '<div class="field-row"><label>API Key</label><input class="input" type="text" data-erp-set="apiKey" value="' + esc(erp.apiKey) + '" /></div>';
+    html += '<div class="field-row"><label>Database ID</label><input class="input" type="text" data-erp-set="databaseId" value="' + esc(erp.databaseId) + '" /></div>';
+    html += '<div class="field-row"><label>Collection</label><input class="input" type="text" data-erp-set="collection" value="' + esc(erp.collection) + '" /></div>';
+    html += '<div class="field-row"><label>Document ID (optional)</label><input class="input" type="text" data-erp-set="docId" value="' + esc(erp.docId) + '" /></div>';
+    html += '<div class="field-row"><label>Default wallet</label><select class="select" data-erp-set="walletId">';
+    if (!erp.wallets || erp.wallets.length === 0) {
+      html += '<option value="">Test connection to load wallets</option>';
+    } else {
+      for (var w = 0; w < erp.wallets.length; w++) {
+        var wl = erp.wallets[w];
+        html += '<option value="' + esc(wl.id) + '"' + (wl.id === erp.walletId ? ' selected' : '') + '>' + esc(wl.name + (wl.type ? (' (' + wl.type + ')') : '')) + '</option>';
+      }
+    }
+    html += '</select></div>';
+    html += '<div class="field-row"><label>Category</label><input class="input" type="text" data-erp-set="category" value="' + esc(erp.category) + '" /></div>';
+    html += '<div class="field-row"><label>Branch</label><input class="input" type="text" data-erp-set="branch" value="' + esc(erp.branch) + '" /></div>';
+    html += '<div class="field-row"><label>Operator name</label><input class="input" type="text" data-erp-set="operator" value="' + esc(erp.operator) + '" /></div>';
+    html += '<div class="chip-row">';
+    html += '<button class="btn btn-sm btn-soft" type="button" data-act="erp-test">Test connection</button>';
+    html += '<button class="btn btn-sm btn-primary" type="button" data-act="erp-send-all">Send now</button>';
+    html += '</div>';
+    if (erpStatus.msg) {
+      html += '<div class="warn-box">' + esc(erpStatus.msg) + '</div>';
+    }
+    html += '</section>';
+
+    // 7. Backup
+    html += '<section class="card plain settings-group"><h3 style="margin:0;">Backup</h3>';
+    html += '<div class="chip-row">';
+    html += '<button class="btn btn-sm btn-soft" type="button" data-act="export-backup">Export backup</button>';
+    html += '<label class="btn btn-sm" style="cursor:pointer;">Import backup<input type="file" accept="application/json,.json" class="hidden" data-act="import-backup" /></label>';
+    if (deferredInstallPrompt) {
+      html += '<button class="btn btn-sm btn-primary" type="button" data-act="install-app">Install app</button>';
+    }
+    html += '</div>';
+    html += '<div class="muted-note">Storage: ' + (DB.usingIndexedDB() ? 'IndexedDB (persistent)' : 'localStorage fallback') + '</div>';
+    html += '</section>';
+
+    return html;
+  }
+
+  // ---- Web Floating Bubble ----
+  var bubbleDrag = null;
+
+  function renderWebBubble(snap) {
+    var wrap = document.getElementById('webBubbleWrap');
+    if (!wrap) return;
+    if (!state.settings.floatingBubble) {
+      wrap.classList.add('hidden');
+      wrap.innerHTML = '';
+      return;
+    }
+
+    wrap.classList.remove('hidden');
+    var pos = state.settings.bubblePos || { x: 0, y: 200 };
+    var maxX = Math.max(8, window.innerWidth - 68);
+    var maxY = Math.max(56, window.innerHeight - 130);
+    var bx = Math.max(8, Math.min(maxX, pos.x));
+    var by = Math.max(56, Math.min(maxY, pos.y));
+    wrap.style.left = bx + 'px';
+    wrap.style.top = by + 'px';
+
+    var alarmCount = snap.filter(function (x) { return x.alarm; }).length;
+    var html = '<button id="webBubbleFab" class="bubble-fab" type="button" aria-label="Quick Add Bubble">+';
+    if (alarmCount > 0) {
+      html += '<span class="bubble-badge tabular">' + alarmCount + '</span>';
+    }
+    html += '</button>';
+
+    if (bubblePanelOpen) {
+      html += '<div class="bubble-panel">';
+      html += '<div class="bubble-panel-head"><span>Quick Add</span><button class="btn btn-xs btn-soft" style="border-radius:99px;font-size:18px;font-weight:700;" type="button" data-bact="close">\u00d7</button></div>';
+      html += '<div class="bubble-panel-body">';
+      for (var i = 0; i < snap.length; i++) {
+        var r = snap[i];
+        html += '<div class="bubble-row' + (r.alarm ? ' alarm' : '') + '">';
+        html += '<div class="bubble-row-top">';
+        html += '<strong>' + esc(r.name) + '</strong>';
+        html += '<button class="quick-cycle" type="button" data-bact="cycle" data-st="' + esc(r.id) + '">\u27f3 ' + esc(r.actName) + '</button>';
+        html += '</div>';
+
+        if (r.alarm) {
+          html += '<div class="bubble-row-controls"><span style="color:var(--red);font-weight:800;font-size:12px;">TIME\'S UP</span><button class="btn btn-xs btn-danger" type="button" data-bact="stop" data-st="' + esc(r.id) + '" data-aid="' + esc(r.actId) + '">Stop</button></div>';
+        }
+
+        if (r.blocked) {
+          html += '<div class="muted-note">Tap the player in the app</div>';
+        } else if (r.kind === 'game') {
+          html += '<div class="bubble-row-controls">';
+          html += '<button class="btn btn-xs" type="button" data-bact="dec" data-st="' + esc(r.id) + '" data-aid="' + esc(r.actId) + '"' + (r.count <= 0 ? ' disabled' : '') + '>\u2212</button>';
+          html += '<span class="tabular" style="min-width:28px;text-align:center;font-weight:800;">' + r.count + '</span>';
+          html += '<button class="btn btn-xs btn-primary" type="button" data-bact="inc" data-st="' + esc(r.id) + '" data-aid="' + esc(r.actId) + '">+</button>';
+          html += '</div>';
+        } else {
+          // Timed line in bubble (clock between minus and plus + Start/Pause)
+          var tLabel = r.timerStatus === 'idle' ? 'Start' : (r.timerStatus === 'running' ? 'Pause' : 'Resume');
+          var bClockCls = r.alarm ? ' is-alarm' : (r.timerStatus === 'running' ? ' is-running' : (r.timerStatus === 'paused' ? ' is-paused' : ''));
+          var bMinusDis = (r.timerStatus === 'idle' || r.elapsedMs < 60000);
+          html += '<div class="bubble-row-controls">';
+          html += '<button class="btn btn-xs" type="button" data-bact="adj" data-st="' + esc(r.id) + '" data-aid="' + esc(r.actId) + '" data-min="-1"' + (bMinusDis ? ' disabled' : '') + ' aria-label="Subtract 1 minute">\u2212</button>';
+          html += '<span class="bubble-clock tabular' + bClockCls + '">' + Core.formatClock(r.elapsedMs) + '</span>';
+          html += '<button class="btn btn-xs btn-primary" type="button" data-bact="adj" data-st="' + esc(r.id) + '" data-aid="' + esc(r.actId) + '" data-min="1" aria-label="Add 1 minute">+</button>';
+          html += '<button class="btn btn-xs btn-primary" type="button" data-bact="timer" data-st="' + esc(r.id) + '" data-aid="' + esc(r.actId) + '">' + tLabel + '</button>';
+          if (r.paidLeftMs >= 0) {
+            html += '<span class="muted-note tabular">left ' + Core.formatClock(r.paidLeftMs) + '</span>';
+          }
+          html += '</div>';
+          if (r.timerStatus !== 'idle') {
+            html += '<div class="bubble-row-controls">';
+            html += '<button class="btn btn-xs" type="button" data-bact="adj" data-st="' + esc(r.id) + '" data-aid="' + esc(r.actId) + '" data-min="-1">\u22121</button>';
+            html += '<button class="btn btn-xs" type="button" data-bact="adj" data-st="' + esc(r.id) + '" data-aid="' + esc(r.actId) + '" data-min="1">+1</button>';
+            html += '<button class="btn btn-xs" type="button" data-bact="adj" data-st="' + esc(r.id) + '" data-aid="' + esc(r.actId) + '" data-min="5">+5</button>';
+            html += '<input class="input input-sm" style="width:68px;" type="number" inputmode="numeric" placeholder="min" data-bbind="adj" data-st="' + esc(r.id) + '" value="' + esc(bubbleAdjustInputs[r.id] || '') + '" />';
+            html += '<button class="btn btn-xs btn-soft" type="button" data-bact="adj-custom" data-st="' + esc(r.id) + '" data-aid="' + esc(r.actId) + '">Apply</button>';
+            html += '</div>';
+          }
+        }
+        html += '</div>';
+      }
+      html += '</div>';
+      html += '<div class="bubble-panel-foot">';
+      html += '<button class="btn btn-sm btn-primary" type="button" data-bact="open">Open counter</button>';
+      html += '<button class="btn btn-sm" type="button" data-bact="close">Close</button>';
+      html += '</div></div>';
+    }
+
+    wrap.innerHTML = html;
+  }
+
+  // ---- Event Delegation ----
+  function setupEvents() {
+    // Bottom nav
+    document.querySelector('.bottom-nav').addEventListener('click', function (e) {
+      var btn = e.target.closest('[data-nav]');
+      if (!btn) return;
+      tab = btn.getAttribute('data-nav');
+      render();
+    });
+
+    document.getElementById('gearBtn').addEventListener('click', function () {
+      tab = 'settings';
+      render();
+    });
+
+    document.getElementById('erpPill').addEventListener('click', function () {
+      tab = 'settings';
+      render();
+    });
+
+    document.getElementById('reloadBtn').addEventListener('click', function () {
+      window.location.reload();
+    });
+
+    function switchStationActivity(stId, aid, now) {
+      var stSw = Core.findStation(state.settings, stId);
+      var sSw = Core.activeSessionFor(state, stId);
+      if (!stSw) return;
+      var prevActSw = activeActFor(stSw, sSw);
+      var prevWasRunning = false;
+      if (prevActSw && prevActSw.id !== aid) {
+        if (sSw && sSw.items) {
+          var prevItSw = sSw.items[stId + ':' + prevActSw.id];
+          var prevStatusSw = prevItSw ? Core.timerStatus(prevItSw) : 'idle';
+          prevWasRunning = prevStatusSw === 'running';
+          if (prevStatusSw === 'running' || prevStatusSw === 'paused') {
+            Core.timerAction(state, stId, prevActSw.id, 'finish', now);
+            stopAlarmFor(sSw.id, stId + ':' + prevActSw.id);
+          }
+        }
+      }
+      selectedAct[stId] = aid;
+      var nextActSw = Core.findActivity(stSw, aid);
+      var sSwNow = Core.activeSessionFor(state, stId);
+      var nextItSw = sSwNow && sSwNow.items ? sSwNow.items[stId + ':' + aid] : null;
+      if (nextActSw && (nextActSw.billing === 'time' || nextActSw.type === 'gta') && nextItSw) {
+        nextItSw.billing = 'time';
+        if (nextItSw.mode !== 'time') {
+          Core.setMode(state, stId, aid, 'time', now);
+        }
+      }
+      if (prevWasRunning && nextActSw) {
+        sSwNow = Core.activeSessionFor(state, stId);
+        nextItSw = sSwNow && sSwNow.items ? sSwNow.items[stId + ':' + aid] : null;
+        var nextModeSw = nextItSw ? nextItSw.mode : Core.defaultModeFor(state.settings, nextActSw);
+        if (nextModeSw === 'time') {
+          var nextStatusSw = nextItSw ? Core.timerStatus(nextItSw) : 'idle';
+          if (nextStatusSw === 'idle') {
+            Core.timerAction(state, stId, aid, 'start', now, 0);
+          } else if (nextStatusSw === 'paused' || nextStatusSw === 'done') {
+            Core.timerAction(state, stId, aid, 'resume', now);
+          }
+        }
+      }
+    }
+
+    function decrementStationGame(stId, aid, now) {
+      var sDec = Core.activeSessionFor(state, stId);
+      var curItDec = sDec && sDec.items ? sDec.items[stId + ':' + aid] : null;
+      if (curItDec && (curItDec.count || 0) > 0) {
+        Core.adjustCount(state, stId, aid, -1, now);
+        return true;
+      }
+      var stDec = Core.findStation(state.settings, stId);
+      var fallbackAid = null;
+      if (sDec && sDec.items) {
+        var logsDec = sDec.log || [];
+        for (var ldi = logsDec.length - 1; ldi >= 0; ldi--) {
+          var lg = logsDec[ldi];
+          if (lg.key && (lg.a === '+' || lg.a === 'player')) {
+            var lit = sDec.items[lg.key];
+            if (lit && !Core.isEarlierLine(sDec, lit) && lit.stationId === stId && (lit.count || 0) > 0 && lit.mode === 'game') {
+              fallbackAid = lit.activityId;
+              break;
+            }
+          }
+        }
+        if (!fallbackAid && stDec) {
+          for (var fai = 0; fai < stDec.activities.length; fai++) {
+            var fa = stDec.activities[fai];
+            var fit = sDec.items[stId + ':' + fa.id];
+            if (fit && (fit.count || 0) > 0 && fit.mode === 'game') {
+              fallbackAid = fa.id;
+              break;
+            }
+          }
+        }
+      }
+      if (fallbackAid) {
+        var fActObj = stDec ? Core.findActivity(stDec, fallbackAid) : null;
+        if (sDec && sDec.split && sDec.split.on && stDec && stDec.loserPays && fActObj && fActObj.versus) {
+          activeSheetSessionId = null;
+          correctMode = false;
+          activeStationSheet = { stId: stId, type: 'split', aid: fallbackAid };
+          renderSheet();
+          return false;
+        }
+        Core.adjustCount(state, stId, fallbackAid, -1, now);
+        return true;
+      }
+      Core.adjustCount(state, stId, aid, -1, now);
+      return true;
+    }
+
+    function handleActionClick(el) {
+      var act = el.getAttribute('data-act');
+      var stId = el.getAttribute('data-st');
+      var aid = el.getAttribute('data-aid');
+      var key = el.getAttribute('data-key');
+
+      if (act === 'toggle-quick') {
+        quickOpen = !quickOpen;
+        localStorage.setItem('pz-quick', quickOpen ? '1' : '0');
+        render();
+        return;
+      }
+      if (act === 'scroll-st') {
+        var card = document.getElementById('card-' + stId);
+        if (card) card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        return;
+      }
+      if (act === 'open-sheet') {
+        activeSheetSessionId = null;
+        correctMode = false;
+        activeStationSheet = {
+          stId: stId,
+          type: el.getAttribute('data-panel'),
+          aid: aid || null
+        };
+        renderSheet();
+        return;
+      }
+      if (act === 'close-sheet') {
+        activeSheetSessionId = null;
+        activeStationSheet = null;
+        correctMode = false;
+        document.getElementById('sheetBackdrop').classList.add('hidden');
+        return;
+      }
+      if (act === 'pick-extra-line') {
+        if (activeStationSheet) {
+          activeStationSheet.aid = aid;
+          renderSheet();
+        }
+        return;
+      }
+      if (act === 'pick-wallet') {
+        selectedWallet[stId] = el.getAttribute('data-wid');
+        render();
+        return;
+      }
+      if (act === 'prepay-cancel') {
+        delete prepayDraft[key];
+        delete prepayInputs[key];
+        render();
+        return;
+      }
+      if (act === 'prepay-preview') {
+        var rawAmt = el.getAttribute('data-amt');
+        prepayInputs[key] = String(rawAmt);
+        var stP = Core.findStation(state.settings, stId);
+        var actP = Core.findActivity(stP, aid);
+        var sP = Core.activeSessionFor(state, stId);
+        var itP = sP && sP.items ? sP.items[key] : null;
+        var tp = itP ? itP.timePrice : actP.timePrice;
+        var iv = itP ? itP.interval : state.settings.interval;
+        prepayDraft[key] = { amount: Number(rawAmt), paidMin: (Number(rawAmt) / tp) * iv };
+        render();
+        return;
+      }
+      if (act === 'rep-kind') {
+        reportKind = el.getAttribute('data-kind');
+        render();
+        return;
+      }
+      if (act === 'hist-filter') {
+        historyFilter = el.getAttribute('data-val');
+        historyLimit = 40;
+        render();
+        return;
+      }
+      if (act === 'hist-more') {
+        historyLimit += 40;
+        render();
+        return;
+      }
+      if (act === 'open-session') {
+        activeStationSheet = null;
+        activeSheetSessionId = el.getAttribute('data-sid');
+        correctMode = false;
+        renderSheet();
+        return;
+      }
+      if (act === 'sheet-edit-start') {
+        correctMode = true;
+        renderSheet();
+        return;
+      }
+      if (act === 'sheet-edit-cancel') {
+        correctMode = false;
+        renderSheet();
+        return;
+      }
+
+      // State-changing actions via serialized queue
+      enqueue(async function () {
+        var now = Date.now();
+        if (act === 'switch-act') {
+          switchStationActivity(stId, aid, now);
+        } else if (act === 'quick-cycle') {
+          var qStCyc = Core.findStation(state.settings, stId);
+          var qSCyc = Core.activeSessionFor(state, stId);
+          if (qStCyc) {
+            var qActs = orderedActivities(qStCyc);
+            var qCurAct = activeActFor(qStCyc, qSCyc);
+            var qCurIdx = 0;
+            for (var qi = 0; qi < qActs.length; qi++) {
+              if (qActs[qi].id === qCurAct.id) { qCurIdx = qi; break; }
+            }
+            var qNextAct = qActs[(qCurIdx + 1) % qActs.length];
+            switchStationActivity(stId, qNextAct.id, now);
+          }
+        } else if (act === 'quick-inc' || act === 'quick-dec') {
+          var qS = Core.activeSessionFor(state, stId);
+          var qStObj = Core.findStation(state.settings, stId);
+          var qActObj = Core.findActivity(qStObj, aid);
+          var qIt = qS && qS.items ? qS.items[stId + ':' + aid] : null;
+          var qMode = qIt ? qIt.mode : Core.defaultModeFor(state.settings, qActObj);
+          if (qMode === 'time') {
+            var qStatus = qIt ? Core.timerStatus(qIt) : 'idle';
+            if (act === 'quick-inc') {
+              if (qStatus === 'idle') Core.timerAction(state, stId, aid, 'start', now, 0);
+              else Core.adjustTime(state, stId, aid, 1, now);
+            } else {
+              Core.adjustTime(state, stId, aid, -1, now);
+            }
+            var qAs = Core.activeSessionFor(state, stId);
+            var qAit = qAs && qAs.items[stId + ':' + aid];
+            if (qAs && qAit && !qAit.alerted) clearSilence(qAs.id, qAit.key);
+          } else {
+            var qSplitOn = !!(qS && qS.split && qS.split.on && qStObj && qStObj.loserPays && qActObj && qActObj.versus);
+            if (qSplitOn) {
+              activeSheetSessionId = null;
+              correctMode = false;
+              activeStationSheet = { stId: stId, type: 'split', aid: aid };
+              renderSheet();
+              return;
+            }
+            if (act === 'quick-inc') {
+              Core.adjustCount(state, stId, aid, 1, now);
+            } else {
+              if (!decrementStationGame(stId, aid, now)) return;
+            }
+          }
+        } else if (act === 'inc') {
+          Core.adjustCount(state, stId, aid, 1, now);
+        } else if (act === 'dec') {
+          if (!decrementStationGame(stId, aid, now)) return;
+        } else if (act === 'set-mode') {
+          Core.setMode(state, stId, aid, el.getAttribute('data-mode'), now);
+        } else if (act === 't-start') {
+          Core.timerAction(state, stId, aid, 'start', now, 0);
+        } else if (act === 't-clock-inc') {
+          var tciS = Core.activeSessionFor(state, stId);
+          var tciIt = tciS && tciS.items ? tciS.items[stId + ':' + aid] : null;
+          var tciStatus = tciIt ? Core.timerStatus(tciIt) : 'idle';
+          if (tciStatus === 'idle') {
+            Core.timerAction(state, stId, aid, 'start', now, 1);
+          } else {
+            if (tciStatus === 'done') {
+              Core.timerAction(state, stId, aid, 'resume', now);
+            }
+            Core.adjustTime(state, stId, aid, 1, now);
+          }
+          var tciAs = Core.activeSessionFor(state, stId);
+          var tciAit = tciAs && tciAs.items[stId + ':' + aid];
+          if (tciAs && tciAit && !tciAit.alerted) clearSilence(tciAs.id, tciAit.key);
+        } else if (act === 't-start-preset') {
+          var presetBack = Number(el.getAttribute('data-min')) || 0;
+          Core.timerAction(state, stId, aid, 'start', now, presetBack);
+        } else if (act === 't-start-earlier') {
+          var back = earlierInputs[key] || 0;
+          Core.timerAction(state, stId, aid, 'start', now, back);
+          delete earlierInputs[key];
+        } else if (act === 't-pause') {
+          Core.timerAction(state, stId, aid, 'pause', now);
+          var ps = Core.activeSessionFor(state, stId);
+          if (ps) stopAlarmFor(ps.id, stId + ':' + aid);
+        } else if (act === 't-resume') {
+          Core.timerAction(state, stId, aid, 'resume', now);
+        } else if (act === 't-finish') {
+          Core.timerAction(state, stId, aid, 'finish', now);
+          var fs = Core.activeSessionFor(state, stId);
+          if (fs) stopAlarmFor(fs.id, stId + ':' + aid);
+        } else if (act === 't-adj' || act === 't-adj-custom') {
+          var dm = act === 't-adj' ? el.getAttribute('data-min') : adjustInputs[key];
+          Core.adjustTime(state, stId, aid, dm, now);
+          if (act === 't-adj-custom') delete adjustInputs[key];
+          var as = Core.activeSessionFor(state, stId);
+          var ait = as && as.items[stId + ':' + aid];
+          if (as && ait && !ait.alerted) clearSilence(as.id, ait.key);
+        } else if (act === 'limit-set') {
+          var presetLim = Math.max(0, Math.min(600, Number(el.getAttribute('data-val')) || 0));
+          Core.setLimit(state, stId, aid, presetLim, now);
+          var lsp = Core.activeSessionFor(state, stId);
+          if (lsp) clearSilence(lsp.id, stId + ':' + aid);
+        } else if (act === 'limit-step') {
+          var ls = Core.activeSessionFor(state, stId);
+          var lit2 = ls && ls.items[stId + ':' + aid];
+          var curLim = lit2 ? (lit2.limitMin || 0) : 0;
+          var nextLim = Math.max(0, Math.min(600, curLim + Number(el.getAttribute('data-delta'))));
+          Core.setLimit(state, stId, aid, nextLim, now);
+          if (ls) clearSilence(ls.id, stId + ':' + aid);
+        } else if (act === 'prepay-confirm' || act === 'prepay-add-btn') {
+          var pAmt = act === 'prepay-confirm' ? Number(el.getAttribute('data-amt')) : prepayInputs[key];
+          var isPaidNow = act === 'prepay-confirm' ? (el.getAttribute('data-paid') === '1') : false;
+          Core.addPrepay(state, stId, aid, pAmt, now, null, { paid: isPaidNow });
+          delete prepayDraft[key];
+          delete prepayInputs[key];
+          var prs = Core.activeSessionFor(state, stId);
+          if (prs) clearSilence(prs.id, stId + ':' + aid);
+        } else if (act === 'prepay-mark-paid') {
+          Core.markPrepayPaid(state, stId, aid, Number(el.getAttribute('data-idx')), now);
+        } else if (act === 'prepay-undo') {
+          Core.removePrepay(state, stId, aid, Number(el.getAttribute('data-idx')), now);
+        } else if (act === 'stop-alarm') {
+          stopStationAlarms(stId);
+        } else if (act === 'toggle-split') {
+          Core.toggleSplit(state, stId, aid, el.getAttribute('data-on') === '1', now);
+        } else if (act === 'add-player') {
+          Core.addPlayer(state, stId, playerInputs[stId] || '', now);
+          playerInputs[stId] = '';
+        } else if (act === 'rename-player') {
+          var pid = el.getAttribute('data-pid');
+          var newName = window.prompt('Rename player (max 16 chars):');
+          if (newName !== null) Core.renamePlayer(state, stId, pid, newName, now);
+        } else if (act === 'rm-player') {
+          Core.removePlayer(state, stId, el.getAttribute('data-pid'), now);
+        } else if (act === 'p-inc' || act === 'p-dec') {
+          Core.playerAdjust(state, stId, aid, el.getAttribute('data-pid'), act === 'p-inc' ? 1 : -1, now);
+        } else if (act === 'earlier-dec') {
+          Core.adjustCount(state, stId, null, -1, now, key);
+        } else if (act === 'earlier-rm') {
+          Core.removeItem(state, stId, key, now);
+        } else if (act === 'do-extra' || act === 'do-extra-custom') {
+          var eAmt = act === 'do-extra' ? el.getAttribute('data-amt') : extraInputs[stId];
+          Core.addExtra(state, stId, aid, eAmt, now);
+          if (act === 'do-extra-custom') extraInputs[stId] = '';
+        } else if (act === 'undo-extra') {
+          Core.removeExtra(state, stId, aid, Number(el.getAttribute('data-idx')), now);
+        } else if (act === 'do-dep' || act === 'do-dep-custom') {
+          var dAmt = act === 'do-dep' ? el.getAttribute('data-amt') : (depositInputs[stId] && depositInputs[stId].add);
+          Core.addDeposit(state, stId, dAmt, now);
+          if (depositInputs[stId]) depositInputs[stId].add = '';
+        } else if (act === 'do-dep-set') {
+          var sAmt = depositInputs[stId] && depositInputs[stId].set;
+          Core.setDeposit(state, stId, sAmt, now);
+          if (depositInputs[stId]) depositInputs[stId].set = '';
+        } else if (act === 'rm-dep') {
+          Core.removeDeposit(state, stId, Number(el.getAttribute('data-idx')), now);
+        } else if (act === 'do-move') {
+          var msess = Core.activeSessionFor(state, stId);
+          if (msess) {
+            Object.keys(msess.items || {}).forEach(function (k) { stopAlarmFor(msess.id, k); });
+            var mres = Core.moveSession(state, msess.id, el.getAttribute('data-to'), now);
+            activeStationSheet = null;
+            delete selectedAct[stId];
+            document.getElementById('sheetBackdrop').classList.add('hidden');
+            toast(mres.joined ? 'Sessions joined' : 'Session moved');
+          }
+        } else if (act === 'do-finish') {
+          var fsess = Core.activeSessionFor(state, stId);
+          if (fsess) {
+            Object.keys(fsess.items || {}).forEach(function (k) { stopAlarmFor(fsess.id, k); });
+          }
+          var paidFlag = el.getAttribute('data-paid') === '1';
+          var wId = selectedWallet[stId] || state.settings.erp.walletId || '';
+          var fres = Core.finishSession(state, stId, paidFlag, now, wId);
+          activeStationSheet = null;
+          delete selectedAct[stId];
+          document.getElementById('sheetBackdrop').classList.add('hidden');
+          if (fres.discarded) {
+            toast(fres.refund > 0 ? ('Discarded empty session \u00b7 Refund ' + Core.formatMoney(fres.refund, state.settings.currency)) : 'Empty session cleared');
+          } else {
+            toast('Session saved' + (fres.refund > 0 ? (' \u00b7 Give back ' + Core.formatMoney(fres.refund, state.settings.currency)) : ''));
+            if (state.settings.erp.enabled && state.settings.erp.auto) {
+              setTimeout(function () { syncErpSessions(fres.session.id); }, 400);
+            }
+          }
+        } else if (act === 'sheet-paid') {
+          var sidPaid = el.getAttribute('data-sid');
+          var paidVal = el.getAttribute('data-paid') === '1';
+          Core.setPaid(state, sidPaid, paidVal, now);
+          if (state.settings.erp.enabled && state.settings.erp.auto) syncErpSessions(sidPaid);
+        } else if (act === 'erp-send-one') {
+          await syncErpSessions(el.getAttribute('data-sid'));
+        } else if (act === 'erp-test') {
+          toast('Testing ERP connection...');
+          var tres = await ERP.test(state.settings.erp);
+          state.settings.erp.docId = tres.docId;
+          state.settings.erp.wallets = tres.wallets;
+          if (!state.settings.erp.walletId && tres.wallets.length > 0) {
+            var cash = tres.wallets.find(function (w) { return String(w.type).toUpperCase() === 'CASH'; });
+            state.settings.erp.walletId = cash ? cash.id : tres.wallets[0].id;
+          }
+          await DB.putSettings(state.settings);
+          erpStatus = { state: 'ok', msg: '' };
+          toast('ERP connected (' + tres.wallets.length + ' wallets, ' + tres.transactions + ' transactions)');
+        } else if (act === 'erp-send-all') {
+          await syncErpSessions(null);
+        } else if (act === 'export-backup') {
+          var bk = Core.exportBackup(state, now);
+          var blob = new Blob([JSON.stringify(bk, null, 2)], { type: 'application/json' });
+          var url = URL.createObjectURL(blob);
+          var a = document.createElement('a');
+          a.href = url;
+          a.download = 'pluszone-backup-' + Core.formatDateInput(now) + '.json';
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          URL.revokeObjectURL(url);
+          toast('Backup exported');
+        } else if (act === 'install-app') {
+          if (deferredInstallPrompt) {
+            deferredInstallPrompt.prompt();
+            await deferredInstallPrompt.userChoice;
+            deferredInstallPrompt = null;
+          }
+        } else if (act === 'test-web-sound') {
+          playAlertSound();
+          toast('Playing alert sound');
+        } else if (act === 'clear-web-sound') {
+          customSoundObj = null;
+          await DB.putMeta('alertSoundFile', null);
+          toast('Using default alarm sound');
+        } else if (act === 'allow-notif') {
+          var plg = getPlugins();
+          if (plg.LocalNotifications) {
+            await plg.LocalNotifications.requestPermissions();
+            if (plg.LocalNotifications.checkExactNotificationSetting) {
+              var ex = await plg.LocalNotifications.checkExactNotificationSetting();
+              if (ex && ex.exact_alarm !== 'granted' && plg.LocalNotifications.changeExactNotificationSetting) {
+                await plg.LocalNotifications.changeExactNotificationSetting();
+              }
+            }
+          }
+        } else if (act === 'test-alert-10') {
+          var plg2 = getPlugins();
+          if (plg2.LocalNotifications) {
+            var chId = 'alarm-default';
+            if (plg2.Ringtone) {
+              var cr = await plg2.Ringtone.ensureChannel({ uri: state.settings.alertSound.uri || '' });
+              if (cr && cr.channelId) chId = cr.channelId;
+            }
+            await plg2.LocalNotifications.schedule({
+              notifications: [{
+                id: 999999,
+                title: 'PlusZone Test Alert',
+                body: 'Alert sound check',
+                channelId: chId,
+                schedule: { at: new Date(Date.now() + 10000), allowWhileIdle: true }
+              }]
+            });
+            toast('Test alert scheduled in 10 seconds');
+          }
+        } else if (act === 'pick-ringtone') {
+          var plg3 = getPlugins();
+          if (plg3.Ringtone) {
+            var rres = await plg3.Ringtone.pick({ currentUri: state.settings.alertSound.uri || '' });
+            if (rres && !rres.cancelled) {
+              state.settings.alertSound = { uri: rres.uri || '', title: rres.title || 'Selected ringtone' };
+              await DB.putSettings(state.settings);
+              toast('Alert sound updated');
+            }
+          }
+        } else if (act === 'default-ringtone') {
+          state.settings.alertSound = { uri: '', title: '' };
+          await DB.putSettings(state.settings);
+          toast('Alert sound reset to default');
+        } else if (act === 'bubble-perm') {
+          var plg4 = getPlugins();
+          if (plg4.FloatingBubble) {
+            await plg4.FloatingBubble.requestPermission();
+          }
+        }
+
+        await flushDirty();
+        await syncNativeAlerts();
+        render();
+      });
+    }
+
+    function handleBoundInput(el) {
+      var bind = el.getAttribute('data-bind');
+      var stId = el.getAttribute('data-st');
+      var key = el.getAttribute('data-key');
+
+      if (bind === 'earlier-input') earlierInputs[key] = el.value;
+      else if (bind === 'adj-input') adjustInputs[key] = el.value;
+      else if (bind === 'prepay-input') {
+        prepayInputs[key] = el.value;
+        var stIn = el.getAttribute('data-st');
+        var aidIn = el.getAttribute('data-aid');
+        var stObjIn = Core.findStation(state.settings, stIn);
+        var actObjIn = Core.findActivity(stObjIn, aidIn);
+        var sIn = Core.activeSessionFor(state, stIn);
+        var itIn = sIn && sIn.items ? sIn.items[key] : null;
+        var tpIn = itIn ? itIn.timePrice : (actObjIn ? actObjIn.timePrice : 0);
+        var ivIn = itIn ? itIn.interval : state.settings.interval;
+        var liveWrap = document.querySelector('[data-prepay-live="' + key + '"]');
+        if (liveWrap && stObjIn && actObjIn) {
+          liveWrap.innerHTML = buildPrepayPreviewHtml(stIn, aidIn, key, stObjIn.name, actObjIn.name, tpIn, ivIn, state.settings.currency, el.value);
+        }
+      }
+      else if (bind === 'extra-input') extraInputs[stId] = el.value;
+      else if (bind === 'player-input') playerInputs[stId] = el.value;
+      else if (bind === 'dep-add') {
+        if (!depositInputs[stId]) depositInputs[stId] = {};
+        depositInputs[stId].add = el.value;
+      } else if (bind === 'dep-set') {
+        if (!depositInputs[stId]) depositInputs[stId] = {};
+        depositInputs[stId].set = el.value;
+      }
+    }
+
+    function handleLimitChange(el) {
+      var stId = el.getAttribute('data-st');
+      var aid = el.getAttribute('data-aid');
+      enqueue(async function () {
+        Core.setLimit(state, stId, aid, el.value, Date.now());
+        var ls = Core.activeSessionFor(state, stId);
+        if (ls) clearSilence(ls.id, stId + ':' + aid);
+        await flushDirty();
+        await syncNativeAlerts();
+        render();
+      });
+    }
+
+    // Main view clicks
+    document.getElementById('view').addEventListener('click', function (e) {
+      var el = e.target.closest('[data-act]');
+      if (!el) return;
+      handleActionClick(el);
+    });
+
+    // Inputs & settings live updates
+    document.getElementById('view').addEventListener('input', function (e) {
+      handleBoundInput(e.target);
+    });
+
+    document.getElementById('view').addEventListener('change', function (e) {
+      var el = e.target;
+      var act = el.getAttribute('data-act');
+
+      if (act === 'rep-date') { reportDate = el.value; render(); return; }
+      if (act === 'rep-from') { reportFrom = el.value; render(); return; }
+      if (act === 'rep-to') { reportTo = el.value; render(); return; }
+
+      if (act === 'limit-input') {
+        handleLimitChange(el);
+        return;
+      }
+
+      if (act === 'web-sound-file' && el.files && el.files[0]) {
+        var file = el.files[0];
+        var reader = new FileReader();
+        reader.onload = function () {
+          enqueue(async function () {
+            customSoundObj = { name: file.name, dataUrl: reader.result };
+            await DB.putMeta('alertSoundFile', customSoundObj);
+            toast('Sound file saved');
+            render();
+          });
+        };
+        reader.readAsDataURL(file);
+        return;
+      }
+
+      if (act === 'import-backup' && el.files && el.files[0]) {
+        var bFile = el.files[0];
+        var bReader = new FileReader();
+        bReader.onload = function () {
+          enqueue(async function () {
+            var parsed = JSON.parse(bReader.result);
+            var validated = Core.validateBackup(parsed);
+            if (!window.confirm('Import backup? This replaces all current sessions and settings.')) return;
+            await DB.replaceAll(validated);
+            state = Core.createState(validated.settings, validated.sessions);
+            Core.ensureActiveSessions(state, Date.now());
+            await flushDirty();
+            toast('Backup imported');
+            render();
+          });
+        };
+        bReader.readAsText(bFile);
+        return;
+      }
+
+      // Settings fields (save immediately on change)
+      var setKey = el.getAttribute('data-set');
+      var erpKey = el.getAttribute('data-erp-set');
+      var stSetKey = el.getAttribute('data-st-set');
+      var actSetKey = el.getAttribute('data-act-set');
+
+      if (setKey || erpKey || stSetKey || actSetKey) {
+        enqueue(async function () {
+          if (setKey) {
+            if (setKey === 'sound' || setKey === 'autoStart' || setKey === 'floatingBubble') {
+              state.settings[setKey] = !!el.checked;
+              if (setKey === 'floatingBubble' && el.checked) {
+                var plg = getPlugins();
+                if (plg.FloatingBubble) {
+                  var p = await plg.FloatingBubble.hasPermission();
+                  if (!p || !p.granted) await plg.FloatingBubble.requestPermission();
+                }
+              }
+            } else if (setKey === 'interval') {
+              var iv = Math.round(Number(el.value));
+              if (!Number.isFinite(iv) || iv < 1) throw new RangeError('Interval must be at least 1 minute');
+              state.settings.interval = iv;
+            } else if (setKey === 'extraAmounts') {
+              var arr = el.value.split(',').map(function (x) { return Core.round2(Number(x.trim())); }).filter(function (n) { return Number.isFinite(n) && n > 0; }).slice(0, 8);
+              if (arr.length === 0) throw new RangeError('Enter at least one positive number');
+              state.settings.extraAmounts = arr;
+            } else {
+              var v = el.value.trim();
+              if (!v) throw new Error('Value cannot be empty');
+              state.settings[setKey] = v;
+            }
+          } else if (erpKey) {
+            if (erpKey === 'enabled' || erpKey === 'auto') {
+              state.settings.erp[erpKey] = !!el.checked;
+            } else {
+              state.settings.erp[erpKey] = el.value.trim();
+            }
+          } else if (stSetKey) {
+            var sidx = Number(el.getAttribute('data-sidx'));
+            var st = state.settings.stations[sidx];
+            if (stSetKey === 'loserPays') st.loserPays = !!el.checked;
+            else if (stSetKey === 'name') st.name = el.value.trim() || st.id;
+          } else if (actSetKey) {
+            var sidx2 = Number(el.getAttribute('data-sidx'));
+            var aidx2 = Number(el.getAttribute('data-aidx'));
+            var aObj = state.settings.stations[sidx2].activities[aidx2];
+            if (actSetKey === 'name') aObj.name = el.value.trim() || aObj.id;
+            else {
+              var pv = Core.round2(Number(el.value));
+              if (!Number.isFinite(pv) || pv < 0) throw new RangeError('Price must be 0 or more');
+              aObj[actSetKey] = pv;
+            }
+          }
+
+          state.settings = Core.mergeSettings(state.settings);
+          await DB.putSettings(state.settings);
+          updateHeaderPills();
+          if (setKey === 'floatingBubble') await syncBubble();
+          if (setKey === 'extraAmounts' || erpKey === 'enabled') render();
+          toast('Settings saved');
+        });
+      }
+    });
+
+    // Sheet events
+    document.getElementById('sheetBackdrop').addEventListener('click', function (e) {
+      if (e.target.id === 'sheetBackdrop') {
+        activeSheetSessionId = null;
+        activeStationSheet = null;
+        correctMode = false;
+        document.getElementById('sheetBackdrop').classList.add('hidden');
+        return;
+      }
+      var el = e.target.closest('[data-act]');
+      if (!el) return;
+      handleActionClick(el);
+    });
+
+    document.getElementById('sheetBackdrop').addEventListener('input', function (e) {
+      handleBoundInput(e.target);
+    });
+
+    document.getElementById('sheetBackdrop').addEventListener('change', function (e) {
+      if (e.target.getAttribute('data-act') === 'limit-input') {
+        handleLimitChange(e.target);
+      }
+    });
+
+    document.getElementById('sheetBackdrop').addEventListener('submit', function (e) {
+      if (e.target.id !== 'correctForm') return;
+      e.preventDefault();
+      var form = e.target;
+      var fd = new FormData(form);
+      var reason = fd.get('reason');
+      var changes = { items: {}, deposit: Number(fd.get('deposit')), paid: fd.get('paid') === 'on' };
+
+      fd.forEach(function (val, k) {
+        if (k.indexOf('count:') === 0) {
+          var ik = k.slice(6);
+          if (!changes.items[ik]) changes.items[ik] = {};
+          changes.items[ik].count = Number(val);
+        } else if (k.indexOf('min:') === 0) {
+          var ik2 = k.slice(4);
+          if (!changes.items[ik2]) changes.items[ik2] = {};
+          changes.items[ik2].minutes = Number(val);
+        } else if (k.indexOf('extra:') === 0) {
+          var ik3 = k.slice(6);
+          if (!changes.items[ik3]) changes.items[ik3] = {};
+          changes.items[ik3].extra = Number(val);
+        } else if (k.indexOf('player:') === 0) {
+          var rest = k.slice(7);
+          var sep = rest.lastIndexOf(':');
+          var ik4 = rest.slice(0, sep);
+          var pid = rest.slice(sep + 1);
+          if (!changes.items[ik4]) changes.items[ik4] = {};
+          if (!changes.items[ik4].byPlayer) changes.items[ik4].byPlayer = {};
+          changes.items[ik4].byPlayer[pid] = Number(val);
+        }
+      });
+
+      var sid = activeSheetSessionId;
+      enqueue(async function () {
+        Core.correctSession(state, sid, changes, reason, Date.now());
+        await flushDirty();
+        correctMode = false;
+        render();
+        toast('Session corrected');
+        if (state.settings.erp.enabled && state.settings.erp.auto) syncErpSessions(sid);
+      });
+    });
+
+    // Web Floating Bubble drag & panel events
+    var bWrap = document.getElementById('webBubbleWrap');
+    bWrap.addEventListener('pointerdown', function (e) {
+      if (!e.target.closest('#webBubbleFab')) return;
+      var pos = state.settings.bubblePos || { x: 0, y: 200 };
+      bubbleDrag = {
+        startX: e.clientX,
+        startY: e.clientY,
+        origX: parseFloat(bWrap.style.left) || pos.x,
+        origY: parseFloat(bWrap.style.top) || pos.y,
+        moved: false
+      };
+      e.target.setPointerCapture(e.pointerId);
+    });
+    bWrap.addEventListener('pointermove', function (e) {
+      if (!bubbleDrag) return;
+      var dx = e.clientX - bubbleDrag.startX;
+      var dy = e.clientY - bubbleDrag.startY;
+      if (Math.hypot(dx, dy) > 9) bubbleDrag.moved = true;
+      var maxX = Math.max(8, window.innerWidth - 68);
+      var maxY = Math.max(56, window.innerHeight - 130);
+      var nx = Math.max(8, Math.min(maxX, bubbleDrag.origX + dx));
+      var ny = Math.max(56, Math.min(maxY, bubbleDrag.origY + dy));
+      bWrap.style.left = nx + 'px';
+      bWrap.style.top = ny + 'px';
+    });
+    bWrap.addEventListener('pointerup', function () {
+      if (!bubbleDrag) return;
+      var moved = bubbleDrag.moved;
+      var nx = Math.round(parseFloat(bWrap.style.left) || 0);
+      var ny = Math.round(parseFloat(bWrap.style.top) || 200);
+      bubbleDrag = null;
+      if (!moved) {
+        bubblePanelOpen = !bubblePanelOpen;
+        syncBubble();
+      } else {
+        state.settings.bubblePos = { x: nx, y: ny };
+        enqueue(async function () { await DB.putSettings(state.settings); });
+      }
+    });
+    bWrap.addEventListener('input', function (e) {
+      var el = e.target;
+      if (el.getAttribute('data-bbind') === 'adj') {
+        bubbleAdjustInputs[el.getAttribute('data-st')] = el.value;
+      }
+    });
+    bWrap.addEventListener('click', function (e) {
+      var el = e.target.closest('[data-bact]');
+      if (!el) return;
+      var bact = el.getAttribute('data-bact');
+      var stId = el.getAttribute('data-st');
+      var aid = el.getAttribute('data-aid');
+      if (bact === 'close') {
+        bubblePanelOpen = false;
+        syncBubble();
+      } else if (bact === 'open') {
+        bubblePanelOpen = false;
+        tab = 'home';
+        render();
+      } else if (bact === 'cycle') {
+        handleBubbleAction({ type: 'cycle', stationId: stId });
+      } else if (bact === 'inc' || bact === 'dec' || bact === 'timer' || bact === 'stop') {
+        handleBubbleAction({ type: bact, stationId: stId, actId: aid });
+      } else if (bact === 'adj') {
+        handleBubbleAction({ type: 'adjust', stationId: stId, actId: aid, value: Number(el.getAttribute('data-min')) });
+      } else if (bact === 'adj-custom') {
+        var val = bubbleAdjustInputs[stId];
+        bubbleAdjustInputs[stId] = '';
+        handleBubbleAction({ type: 'adjust', stationId: stId, actId: aid, value: Number(val) });
+      }
+    });
+
+    // Visibility & online/offline
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState === 'visible') {
+        var now = Date.now();
+        checkAlerts(now);
+        redrawIfIdle();
+        ensureTickLoop();
+      } else {
+        ensureTickLoop();
+        updateWakeLock(Date.now());
+      }
+    });
+
+    window.addEventListener('online', function () {
+      updateHeaderPills();
+      syncErpSessions(null);
+    });
+    window.addEventListener('offline', updateHeaderPills);
+
+    window.addEventListener('beforeinstallprompt', function (e) {
+      e.preventDefault();
+      deferredInstallPrompt = e;
+      if (tab === 'settings') redrawIfIdle();
+    });
+  }
+
+  // ---- Init ----
+  async function init() {
+    await DB.open();
+    var loaded = await DB.load();
+    var settings = Core.mergeSettings(loaded.settings);
+    var dirtySettings = false;
+    if (!settings.erp.device) {
+      settings.erp.device = Math.random().toString(36).slice(2, 6).toUpperCase().padEnd(4, 'X');
+      dirtySettings = true;
+    }
+
+    customSoundObj = await DB.getMeta('alertSoundFile');
+    state = Core.createState(settings, loaded.sessions);
+    Core.ensureActiveSessions(state, Date.now());
+    if (dirtySettings) await DB.putSettings(state.settings);
+    await flushDirty();
+
+    // Shortcut ?go= handling
+    try {
+      var params = new URLSearchParams(window.location.search);
+      var go = params.get('go');
+      if (go === 'home' || go === 'reports' || go === 'history' || go === 'settings') {
+        tab = go;
+      }
+      if (params.has('go')) {
+        window.history.replaceState(null, '', window.location.pathname);
+      }
+    } catch (e) {}
+
+    // Service Worker registration (http/https only)
+    if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.protocol === 'http:')) {
+      navigator.serviceWorker.register('./sw.js').catch(function () {});
+      navigator.serviceWorker.addEventListener('controllerchange', function () {
+        if (swHadController) {
+          var banner = document.getElementById('updateBanner');
+          if (banner) banner.classList.remove('hidden');
+        }
+        swHadController = true;
+      });
+    }
+
+    // Native listeners
+    var plugins = getPlugins();
+    if (plugins.FloatingBubble) {
+      plugins.FloatingBubble.addListener('bubbleAction', function (payload) {
+        handleBubbleAction(payload);
+      });
+      // Replay queued actions stored while WebView was asleep
+      if (typeof plugins.FloatingBubble.drainPendingActions === 'function') {
+        try {
+          var drained = await plugins.FloatingBubble.drainPendingActions();
+          if (drained && Array.isArray(drained.actions)) {
+            for (var i = 0; i < drained.actions.length; i++) {
+              handleBubbleAction(drained.actions[i]);
+            }
+          }
+        } catch (e) {}
+      }
+    }
+    if (plugins.LocalNotifications) {
+      plugins.LocalNotifications.addListener('localNotificationActionPerformed', function (info) {
+        var extra = info && info.notification && info.notification.extra;
+        if (extra && extra.sessionId && extra.itemKey) {
+          stopAlarmFor(extra.sessionId, extra.itemKey);
+          render();
+        }
+      });
+      if (!localStorage.getItem('pz-notif-hint')) {
+        try {
+          var perm = await plugins.LocalNotifications.checkPermissions();
+          if (!perm || perm.display !== 'granted') {
+            localStorage.setItem('pz-notif-hint', '1');
+            toast('Allow notifications & exact alarms in Settings for locked-screen alerts', false, 5000);
+          }
+        } catch (e) {}
+      }
+    }
+
+    setupEvents();
+    render();
+    await checkAlerts(Date.now());
+    await syncNativeAlerts();
+    syncErpSessions(null);
+  }
+
+  init();
+}());

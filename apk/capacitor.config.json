@@ -1,0 +1,8 @@
+{
+  "appId": "com.pluszone.gamecounter",
+  "appName": "PlusZone Game Counter",
+  "webDir": "www",
+  "server": {
+    "androidScheme": "https"
+  }
+}

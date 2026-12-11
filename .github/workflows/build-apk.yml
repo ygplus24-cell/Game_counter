@@ -1,0 +1,63 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install APK dependencies and copy web files
+        working-directory: apk
+        run: |
+          npm install
+          node scripts/copy-web.js
+
+      - name: Add Android platform and patch
+        working-directory: apk
+        run: |
+          npx cap add android
+          npx cap sync android
+          node scripts/patch-android.js
+
+      - name: Build Debug APK
+        id: gradle_build
+        continue-on-error: true
+        working-directory: apk/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Fallback rebuild without floating bubble
+        if: steps.gradle_build.outcome == 'failure'
+        working-directory: apk
+        run: |
+          echo "::warning::Gradle build with floating bubble failed; rebuilding without bubble (--no-bubble)."
+          rm -rf android
+          npx cap add android
+          npx cap sync android
+          node scripts/patch-android.js --no-bubble
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PlusZone-Game-Counter-apk
+          path: apk/android/app/build/outputs/apk/debug/app-debug.apk
