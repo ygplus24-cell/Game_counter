@@ -579,6 +579,42 @@
     return false;
   }
 
+  function anyLiveTickerNeeded() {
+    if (anyTimerRunning()) return true;
+    for (var i = 0; i < state.sessions.length; i++) {
+      var s = state.sessions[i];
+      if (s.status !== 'active' || !s.items) continue;
+      var keys = Object.keys(s.items);
+      for (var j = 0; j < keys.length; j++) {
+        var it = s.items[keys[j]];
+        if (it && !Core.isEarlierLine(s, it) && (it.count || 0) > 0) return true;
+      }
+    }
+    return false;
+  }
+
+  function lastMatchAddedAt(st, s) {
+    if (!st || !s || !s.log || !s.log.length) return 0;
+    for (var i = s.log.length - 1; i >= 0; i--) {
+      var e = s.log[i];
+      if (!e) continue;
+      var isAdd = (e.a === '+' || (e.a === 'player' && e.action === '+'));
+      if (!isAdd) continue;
+      var item = e.key && s.items ? s.items[e.key] : null;
+      if (item && Core.isEarlierLine(s, item)) continue;
+      if (e.stationId === st.id || (item && item.stationId === st.id)) {
+        return Number(e.t) || 0;
+      }
+    }
+    return 0;
+  }
+
+  function formatLastAddedText(ts, now) {
+    if (!ts || ts <= 0) return '';
+    var min = Math.floor(Math.max(0, now - ts) / 60000);
+    return 'last added ' + min + ' min ago';
+  }
+
   function updateLiveElements(now) {
     var nodes = document.querySelectorAll('[data-live]');
     for (var i = 0; i < nodes.length; i++) {
@@ -588,6 +624,14 @@
       var key = el.getAttribute('data-key');
       var s = Core.findSession(state, sid);
       if (!s) continue;
+
+      if (kind === 'last-added') {
+        var stIdAgo = el.getAttribute('data-st');
+        var stObjAgo = Core.findStation(state.settings, stIdAgo);
+        var agoTs = stObjAgo ? lastMatchAddedAt(stObjAgo, s) : 0;
+        el.textContent = agoTs > 0 ? formatLastAddedText(agoTs, now) : '';
+        continue;
+      }
 
       if (kind === 'station-total') {
         el.textContent = Core.formatMoney(Core.sessionTotal(s, now), state.settings.currency);
@@ -694,19 +738,21 @@
   }
 
   function ensureTickLoop() {
-    var shouldRun = document.visibilityState === 'visible' && anyTimerRunning();
+    var shouldRun = document.visibilityState === 'visible' && anyLiveTickerNeeded();
     if (shouldRun && !tickTimer) {
       tickTimer = setInterval(function () {
-        if (document.visibilityState !== 'visible' || !anyTimerRunning()) {
+        if (document.visibilityState !== 'visible' || !anyLiveTickerNeeded()) {
           clearInterval(tickTimer);
           tickTimer = null;
           return;
         }
         var now = Date.now();
         updateLiveElements(now);
-        checkBlockChanges(now);
-        checkAlerts(now);
-        syncBubble();
+        if (anyTimerRunning()) {
+          checkBlockChanges(now);
+          checkAlerts(now);
+          syncBubble();
+        }
       }, 1000);
     } else if (!shouldRun && tickTimer) {
       clearInterval(tickTimer);
@@ -938,6 +984,16 @@
     return Core.round2(sum);
   }
 
+  function itemPlayDetail(it, now, cur) {
+    var ch = Core.itemCharge(it, now);
+    var parts = [];
+    if (ch.games > 0) parts.push(ch.games === 1 ? '1 game' : (ch.games + ' games'));
+    if (it.timer && it.timer.started) parts.push(Core.formatClock(ch.ms));
+    if (ch.extraAmount > 0) parts.push('+' + Core.formatMoney(ch.extraAmount, cur) + ' extra');
+    if (parts.length === 0 && ch.prepaidAmount > 0) parts.push('pay for ' + Core.formatMoney(ch.prepaidAmount, cur));
+    return { detail: parts.join(' + '), charge: ch };
+  }
+
   var SVG_PLAY = '<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg>';
   var SVG_PAUSE = '<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16"></rect><rect x="14" y="4" width="4" height="16"></rect></svg>';
   var SVG_STOP = '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"></rect></svg>';
@@ -1099,9 +1155,15 @@
       if (mode === 'game') {
         var count = stationGamesCount(st, s);
         var splitOn = !!(s && s.split && s.split.on && st.loserPays && act.versus);
+        var agoTs = count > 0 ? lastMatchAddedAt(st, s) : 0;
 
         html += '<div class="st-game-row">';
-        html += '<div class="st-game-info"><span class="st-timer-sub">' + (count === 1 ? '1 game played' : (count + ' games played')) + '</span></div>';
+        html += '<div class="st-game-info">';
+        html += '<span class="st-timer-sub">' + (count === 1 ? '1 game played' : (count + ' games played')) + '</span>';
+        if (agoTs > 0 && s) {
+          html += '<span class="ago tabular" data-live="last-added" data-sid="' + esc(s.id) + '" data-st="' + esc(st.id) + '">' + esc(formatLastAddedText(agoTs, now)) + '</span>';
+        }
+        html += '</div>';
         html += '<div class="ctl st-game-counter">';
         if (splitOn) {
           html += '<button class="rb cap-dec" type="button" data-act="open-sheet" data-panel="split" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" aria-label="Subtract player game">\u2212</button>';
@@ -1215,20 +1277,26 @@
       html += '<button class="pill-action-deposit" type="button" data-act="open-sheet" data-panel="deposit" data-st="' + esc(st.id) + '">' + (bal.deposit > 0 ? ('Deposit (' + Core.formatMoney(bal.deposit, cur) + ')') : 'Deposit') + '</button>';
       html += '</div>';
 
-      // 6. Session Footer (Transfer & Checkout, shown when occupied, deposit present, or moved items present)
+      // 6. Session Footer (Moved items, Balance, Transfer & Checkout)
       if (!empty || bal.deposit > 0 || earlierKeys.length > 0) {
         html += '<div class="st-foot">';
         if (earlierKeys.length > 0) {
-          var earBalText = bal.refund > 0
-            ? ('Moved+ \u00b7 Back ' + Core.formatMoney(bal.refund, cur))
-            : ('Moved+ \u00b7 Due ' + Core.formatMoney(bal.due, cur));
-          html += '<button class="st-bal-btn tabular" type="button" data-act="open-sheet" data-panel="earlier" data-st="' + esc(st.id) + '"' + (s ? (' data-live="balance-short" data-earlier="1" data-sid="' + esc(s.id) + '"') : '') + '>' + esc(earBalText) + '</button>';
-        } else {
-          var balText = 'Total ' + Core.formatMoney(bal.total, cur) +
-            ' \u00b7 Paid in advance ' + Core.formatMoney(bal.deposit, cur) +
-            (bal.refund > 0 ? (' \u00b7 Give back ' + Core.formatMoney(bal.refund, cur)) : (' \u00b7 Due ' + Core.formatMoney(bal.due, cur)));
-          html += '<div class="st-bal tabular"' + (s ? (' data-live="balance-line" data-sid="' + esc(s.id) + '"') : '') + '>' + esc(balText) + '</div>';
+          html += '<button class="st-moved-box" type="button" data-act="open-sheet" data-panel="earlier" data-st="' + esc(st.id) + '">';
+          html += '<div class="st-moved-head"><span>Moved from earlier</span><span class="st-moved-edit">Manage</span></div>';
+          for (var ekCard = 0; ekCard < earlierKeys.length; ekCard++) {
+            var mIt = s.items[earlierKeys[ekCard]];
+            var mInfo = itemPlayDetail(mIt, now, cur);
+            html += '<div class="st-moved-row">';
+            html += '<span class="st-moved-name">' + esc((mIt.stationName || mIt.stationId) + ' \u00b7 ' + mIt.name) + (mInfo.detail ? (' <span class="st-moved-detail">(' + esc(mInfo.detail) + ')</span>') : '') + '</span>';
+            html += '<strong class="st-moved-amt tabular">' + Core.formatMoney(mInfo.charge.total, cur) + '</strong>';
+            html += '</div>';
+          }
+          html += '</button>';
         }
+        var balText = 'Total ' + Core.formatMoney(bal.total, cur) +
+          ' \u00b7 Paid in advance ' + Core.formatMoney(bal.deposit, cur) +
+          (bal.refund > 0 ? (' \u00b7 Give back ' + Core.formatMoney(bal.refund, cur)) : (' \u00b7 Due ' + Core.formatMoney(bal.due, cur)));
+        html += '<div class="st-bal tabular"' + (s ? (' data-live="balance-line" data-sid="' + esc(s.id) + '"') : '') + '>' + esc(balText) + '</div>';
         html += '<div class="st-foot-btns">';
         html += '<button class="btn-foot cap-move" type="button" data-act="open-sheet" data-panel="move" data-st="' + esc(st.id) + '"' + (empty ? ' disabled' : '') + '>' + SVG_SWAP + '<span>Move</span></button>';
         html += '<button class="btn-foot cap-finish" type="button" data-act="open-sheet" data-panel="finish" data-st="' + esc(st.id) + '">' + SVG_CHECK + '<span>Finish session</span></button>';
@@ -1378,11 +1446,15 @@
       html += '</div>'; // timer-box
     } else if (pan.type === 'split') {
       var splitOn = !!(s && s.split && s.split.on && st.loserPays && act.versus);
+      var splitAgoTs = (s && stationGamesCount(st, s) > 0) ? lastMatchAddedAt(st, s) : 0;
       html += '<div class="act-top"><span class="act-name">' + esc(act.name) + ' \u00b7 Loser pays</span>';
       html += '<div class="seg-toggle">';
       html += '<button class="seg-btn' + (!splitOn ? ' active' : '') + '" type="button" data-act="toggle-split" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-on="0">Shared</button>';
       html += '<button class="seg-btn' + (splitOn ? ' active' : '') + '" type="button" data-act="toggle-split" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-on="1">Loser pays</button>';
       html += '</div></div>';
+      if (splitAgoTs > 0 && s) {
+        html += '<span class="ago tabular" data-live="last-added" data-sid="' + esc(s.id) + '" data-st="' + esc(st.id) + '">' + esc(formatLastAddedText(splitAgoTs, now)) + '</span>';
+      }
 
       if (splitOn && s && s.split) {
         var pTots = Core.playerTotals(s, now);
@@ -1480,6 +1552,18 @@
       }
     } else if (pan.type === 'move') {
       html += '<div style="font-weight:700;">Move ' + esc(st.name) + ' to</div>';
+      if (s) {
+        var mvKeys = Object.keys(s.items || {}).filter(function (k) { return Core.isItemUsed(s.items[k]); });
+        if (mvKeys.length > 0) {
+          html += '<div class="panel-box">';
+          for (var mvi = 0; mvi < mvKeys.length; mvi++) {
+            var mvIt = s.items[mvKeys[mvi]];
+            var mvInfo = itemPlayDetail(mvIt, now, cur);
+            html += '<div class="list-item"><span>' + esc((mvIt.stationName || mvIt.stationId) + ' \u00b7 ' + mvIt.name) + (mvInfo.detail ? (' (' + esc(mvInfo.detail) + ')') : '') + '</span><strong class="tabular">' + Core.formatMoney(mvInfo.charge.total, cur) + '</strong></div>';
+          }
+          html += '</div>';
+        }
+      }
       html += '<div class="chip-row">';
       for (var mi = 0; mi < state.settings.stations.length; mi++) {
         var target = state.settings.stations[mi];
@@ -1500,9 +1584,9 @@
       } else {
         for (var ek = 0; ek < earlierKeys.length; ek++) {
           var eIt = s.items[earlierKeys[ek]];
-          var eCh = Core.itemCharge(eIt, now);
+          var eInfo = itemPlayDetail(eIt, now, cur);
           html += '<div class="list-item">';
-          html += '<span>' + esc(eIt.stationName + ' \u00b7 ' + eIt.name) + ' (' + (eIt.mode === 'game' ? (eIt.count + ' games') : Core.formatClock(eCh.ms)) + ') \u00b7 <strong>' + Core.formatMoney(eCh.total, cur) + '</strong></span>';
+          html += '<span>' + esc(eIt.stationName + ' \u00b7 ' + eIt.name) + (eInfo.detail ? (' (' + esc(eInfo.detail) + ')') : '') + ' \u00b7 <strong>' + Core.formatMoney(eInfo.charge.total, cur) + '</strong></span>';
           html += '<div class="chip-row">';
           if (eIt.mode === 'game' && eIt.count > 0) {
             html += '<button class="btn btn-xs" type="button" data-act="earlier-dec" data-st="' + esc(st.id) + '" data-key="' + esc(eIt.key) + '">\u2212</button>';
@@ -1518,8 +1602,8 @@
         for (var fi = 0; fi < fKeys.length; fi++) {
           var fIt = s.items[fKeys[fi]];
           if (!Core.isItemUsed(fIt)) continue;
-          var fCh = Core.itemCharge(fIt, now);
-          html += '<div class="list-item"><span>' + esc(fIt.stationName + ' \u00b7 ' + fIt.name) + ' (' + (fIt.mode === 'game' ? (fCh.games + ' games') : Core.formatClock(fCh.ms)) + ')</span><strong class="tabular">' + Core.formatMoney(fCh.total, cur) + '</strong></div>';
+          var fInfo = itemPlayDetail(fIt, now, cur);
+          html += '<div class="list-item"><span>' + esc(fIt.stationName + ' \u00b7 ' + fIt.name) + (fInfo.detail ? (' (' + esc(fInfo.detail) + ')') : '') + '</span><strong class="tabular">' + Core.formatMoney(fInfo.charge.total, cur) + '</strong></div>';
         }
       }
       html += '<div class="tabular" style="font-size:16px;font-weight:700;padding-top:4px;">Total: ' + Core.formatMoney(bal.total, cur) + (bal.deposit > 0 ? (' \u00b7 Paid in advance: ' + Core.formatMoney(bal.deposit, cur)) : '') + (bal.due > 0 ? (' \u00b7 Due: ' + Core.formatMoney(bal.due, cur)) : '') + '</div>';
