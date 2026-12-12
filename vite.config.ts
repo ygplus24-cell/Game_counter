@@ -20,10 +20,26 @@ export default defineConfig(() => {
             return;
           }
           const distDir = path.resolve(__dirname, 'dist');
+          const distAssetsDir = path.resolve(distDir, 'assets');
+          const distIndex = path.resolve(distDir, 'index.html');
           const srcAssets = path.resolve(__dirname, 'src/assets');
-          const distAssets = path.resolve(distDir, 'src/assets');
+          const distSrcAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
-            fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
+            fs.cpSync(srcAssets, distSrcAssets, {recursive: true, force: true});
+          }
+          if (fs.existsSync(distIndex)) {
+            const html = fs.readFileSync(distIndex, 'utf8')
+              .replace(/href="\/assets\/manifest-[^"]+\.json"/g, 'href="./manifest.json"')
+              .replace(/href="\/assets\/icon-192-[^"]+\.png"/g, 'href="./icon-192.png"')
+              .replace(/href="\/assets\/icon-512-[^"]+\.png"/g, 'href="./icon-512.png"');
+            fs.writeFileSync(distIndex, html);
+          }
+          if (fs.existsSync(distAssetsDir)) {
+            for (const entry of fs.readdirSync(distAssetsDir)) {
+              if (/^(manifest-|icon-192-|icon-512-)/.test(entry)) {
+                fs.rmSync(path.resolve(distAssetsDir, entry), {force: true});
+              }
+            }
           }
           const staticFiles = [
             'styles.css',
