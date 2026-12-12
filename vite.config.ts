@@ -52,6 +52,7 @@ export default defineConfig(() => {
             'alarm.wav',
             'icon-192.png',
             'icon-512.png',
+            'icon-maskable-512.png',
           ];
           for (const file of staticFiles) {
             const srcFile = path.resolve(__dirname, file);

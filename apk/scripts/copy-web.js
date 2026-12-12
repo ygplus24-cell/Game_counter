@@ -15,7 +15,8 @@ const files = [
   'manifest.json',
   'alarm.wav',
   'icon-192.png',
-  'icon-512.png'
+  'icon-512.png',
+  'icon-maskable-512.png'
 ];
 
 fs.mkdirSync(wwwDir, { recursive: true });
