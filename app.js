@@ -47,6 +47,7 @@
   var bubblePanelOpen = false;
   var bubbleActIdx = {};     // stationId -> activity index
   var bubbleAdjustInputs = {}; // stationId -> string
+  var pipWindow = null;
 
   // PWA / ERP runtime state
   var deferredInstallPrompt = null;
@@ -486,6 +487,103 @@
     return out;
   }
 
+  function hasDocPipSupport() {
+    return typeof window !== 'undefined' &&
+      'documentPictureInPicture' in window &&
+      window.documentPictureInPicture &&
+      typeof window.documentPictureInPicture.requestWindow === 'function';
+  }
+
+  function isPipOpen() {
+    return !!(pipWindow && !pipWindow.closed);
+  }
+
+  function renderPipBubble(snap) {
+    if (!isPipOpen()) return;
+    var doc = pipWindow.document;
+    var active = doc.activeElement;
+    if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA')) return;
+    var root = doc.getElementById('pipBubbleRoot');
+    if (!root) return;
+    root.innerHTML = buildBubblePanelInnerHtml(snap, true);
+  }
+
+  function handleBubblePanelAction(el) {
+    var bact = el.getAttribute('data-bact');
+    var stId = el.getAttribute('data-st');
+    var aid = el.getAttribute('data-aid');
+    if (bact === 'popout') {
+      openBubblePip();
+    } else if (bact === 'close') {
+      if (isPipOpen() && el.ownerDocument === pipWindow.document) {
+        pipWindow.close();
+      } else {
+        bubblePanelOpen = false;
+        syncBubble();
+      }
+    } else if (bact === 'open') {
+      if (isPipOpen() && el.ownerDocument === pipWindow.document) {
+        try { window.focus(); } catch (e) {}
+        pipWindow.close();
+      } else {
+        bubblePanelOpen = false;
+      }
+      tab = 'home';
+      render();
+    } else if (bact === 'cycle') {
+      handleBubbleAction({ type: 'cycle', stationId: stId });
+    } else if (bact === 'inc' || bact === 'dec' || bact === 'timer' || bact === 'stop') {
+      handleBubbleAction({ type: bact, stationId: stId, actId: aid });
+    } else if (bact === 'adj') {
+      handleBubbleAction({ type: 'adjust', stationId: stId, actId: aid, value: Number(el.getAttribute('data-min')) });
+    } else if (bact === 'adj-custom') {
+      var val = bubbleAdjustInputs[stId];
+      bubbleAdjustInputs[stId] = '';
+      handleBubbleAction({ type: 'adjust', stationId: stId, actId: aid, value: Number(val) });
+    }
+  }
+
+  async function openBubblePip() {
+    if (!hasDocPipSupport()) return;
+    if (isPipOpen()) {
+      try { pipWindow.focus(); } catch (e) {}
+      return;
+    }
+    try {
+      var win = await window.documentPictureInPicture.requestWindow({ width: 340, height: 440 });
+      pipWindow = win;
+      var doc = win.document;
+      doc.title = 'Quick Add — PlusZone';
+      var cssHref = new URL('./styles.css', window.location.href).href;
+      doc.head.innerHTML = '<link rel="stylesheet" href="' + esc(cssHref) + '"><style>body{padding:0;margin:0;min-height:auto;background:var(--card);} .bubble-panel.pip-mode{position:static;width:100%;max-height:100vh;height:100vh;border-radius:0;box-shadow:none;}</style>';
+      doc.body.innerHTML = '<div id="pipBubbleRoot" class="bubble-panel pip-mode"></div>';
+
+      doc.body.addEventListener('input', function (e) {
+        var el = e.target;
+        if (el && el.getAttribute('data-bbind') === 'adj') {
+          bubbleAdjustInputs[el.getAttribute('data-st')] = el.value;
+        }
+      });
+      doc.body.addEventListener('click', function (e) {
+        var el = e.target.closest('[data-bact]');
+        if (!el) return;
+        handleBubblePanelAction(el);
+      });
+
+      win.addEventListener('pagehide', function () {
+        if (pipWindow === win) pipWindow = null;
+        ensureTickLoop();
+      });
+
+      bubblePanelOpen = false;
+      renderPipBubble(buildBubbleSnapshot(Date.now()));
+      renderWebBubble(buildBubbleSnapshot(Date.now()));
+      ensureTickLoop();
+    } catch (err) {
+      toast('Could not open floating window: ' + (err && err.message ? err.message : 'blocked'), true);
+    }
+  }
+
   async function syncBubble() {
     var plugins = getPlugins();
     var snap = buildBubbleSnapshot(Date.now());
@@ -507,6 +605,7 @@
       } catch (e) {}
     } else {
       renderWebBubble(snap);
+      if (isPipOpen()) renderPipBubble(snap);
     }
   }
 
@@ -738,10 +837,12 @@
   }
 
   function ensureTickLoop() {
-    var shouldRun = document.visibilityState === 'visible' && anyLiveTickerNeeded();
+    var canTick = document.visibilityState === 'visible' || isPipOpen();
+    var shouldRun = canTick && anyLiveTickerNeeded();
     if (shouldRun && !tickTimer) {
       tickTimer = setInterval(function () {
-        if (document.visibilityState !== 'visible' || !anyLiveTickerNeeded()) {
+        var activeTick = document.visibilityState === 'visible' || isPipOpen();
+        if (!activeTick || !anyLiveTickerNeeded()) {
           clearInterval(tickTimer);
           tickTimer = null;
           return;
@@ -751,6 +852,8 @@
         if (anyTimerRunning()) {
           checkBlockChanges(now);
           checkAlerts(now);
+          syncBubble();
+        } else if (isPipOpen()) {
           syncBubble();
         }
       }, 1000);
@@ -1952,7 +2055,13 @@
     html += '<section class="card plain settings-group"><h3 style="margin:0;">Floating bubble</h3>';
     html += '<label class="toggle-row"><span>Show floating bubble</span><input type="checkbox" data-set="floatingBubble"' + (stg.floatingBubble ? ' checked' : '') + ' /></label>';
     if (plugins.FloatingBubble) {
-      html += '<button class="btn btn-sm" type="button" data-act="bubble-perm">Allow "Display over other apps"</button>';
+      html += '<button class="btn btn-sm btn-primary" type="button" data-act="bubble-perm">Allow "Display over other apps"</button>';
+      html += '<div class="muted-note">Grant Display over other apps so the + button stays on screen when you leave the app.</div>';
+    } else if (hasDocPipSupport()) {
+      html += '<button class="btn btn-sm btn-primary" type="button" data-act="bubble-popout">Float outside app</button>';
+      html += '<div class="muted-note">Opens an always-on-top Quick Add window that stays visible over other apps.</div>';
+    } else {
+      html += '<div class="muted-note">Mobile browsers only allow floating buttons inside the tab. To display this + button when you leave the app on Android, use the Android APK with "Display over other apps" enabled.</div>';
     }
     html += '</section>';
 
@@ -2005,6 +2114,72 @@
   // ---- Web Floating Bubble ----
   var bubbleDrag = null;
 
+  function buildBubblePanelInnerHtml(snap, inPip) {
+    var html = '<div class="bubble-panel-head"><span>Quick Add</span>';
+    html += '<div style="display:flex;align-items:center;gap:6px;">';
+    if (!inPip && hasDocPipSupport()) {
+      html += '<button class="btn btn-xs btn-primary" type="button" data-bact="popout">Float outside app</button>';
+    }
+    html += '<button class="btn btn-xs btn-soft" style="border-radius:99px;font-size:18px;font-weight:700;" type="button" data-bact="close">\u00d7</button>';
+    html += '</div></div>';
+    html += '<div class="bubble-panel-body">';
+    for (var i = 0; i < snap.length; i++) {
+      var r = snap[i];
+      html += '<div class="bubble-row' + (r.alarm ? ' alarm' : '') + '">';
+      html += '<div class="bubble-row-top">';
+      html += '<strong>' + esc(r.name) + '</strong>';
+      html += '<button class="quick-cycle" type="button" data-bact="cycle" data-st="' + esc(r.id) + '">\u27f3 ' + esc(r.actName) + '</button>';
+      html += '</div>';
+
+      if (r.alarm) {
+        html += '<div class="bubble-row-controls"><span style="color:var(--red);font-weight:800;font-size:12px;">TIME\'S UP</span><button class="btn btn-xs btn-danger" type="button" data-bact="stop" data-st="' + esc(r.id) + '" data-aid="' + esc(r.actId) + '">Stop</button></div>';
+      }
+
+      if (r.blocked) {
+        html += '<div class="muted-note">Tap the player in the app</div>';
+      } else if (r.kind === 'game') {
+        html += '<div class="bubble-row-controls">';
+        html += '<button class="btn btn-xs" type="button" data-bact="dec" data-st="' + esc(r.id) + '" data-aid="' + esc(r.actId) + '"' + (r.count <= 0 ? ' disabled' : '') + '>\u2212</button>';
+        html += '<span class="tabular" style="min-width:28px;text-align:center;font-weight:800;">' + r.count + '</span>';
+        html += '<button class="btn btn-xs btn-primary" type="button" data-bact="inc" data-st="' + esc(r.id) + '" data-aid="' + esc(r.actId) + '">+</button>';
+        html += '</div>';
+      } else {
+        // Timed line in bubble (clock between minus and plus + Start/Pause)
+        var tLabel = r.timerStatus === 'idle' ? 'Start' : (r.timerStatus === 'running' ? 'Pause' : 'Resume');
+        var bClockCls = r.alarm ? ' is-alarm' : (r.timerStatus === 'running' ? ' is-running' : (r.timerStatus === 'paused' ? ' is-paused' : ''));
+        var bMinusDis = (r.timerStatus === 'idle' || r.elapsedMs < 60000);
+        html += '<div class="bubble-row-controls">';
+        html += '<button class="btn btn-xs" type="button" data-bact="adj" data-st="' + esc(r.id) + '" data-aid="' + esc(r.actId) + '" data-min="-1"' + (bMinusDis ? ' disabled' : '') + ' aria-label="Subtract 1 minute">\u2212</button>';
+        html += '<span class="bubble-clock tabular' + bClockCls + '">' + Core.formatClock(r.elapsedMs) + '</span>';
+        html += '<button class="btn btn-xs btn-primary" type="button" data-bact="adj" data-st="' + esc(r.id) + '" data-aid="' + esc(r.actId) + '" data-min="1" aria-label="Add 1 minute">+</button>';
+        html += '<button class="btn btn-xs btn-primary" type="button" data-bact="timer" data-st="' + esc(r.id) + '" data-aid="' + esc(r.actId) + '">' + tLabel + '</button>';
+        if (r.paidLeftMs >= 0) {
+          html += '<span class="muted-note tabular">left ' + Core.formatClock(r.paidLeftMs) + '</span>';
+        }
+        html += '</div>';
+        if (r.timerStatus !== 'idle') {
+          html += '<div class="bubble-row-controls">';
+          html += '<button class="btn btn-xs" type="button" data-bact="adj" data-st="' + esc(r.id) + '" data-aid="' + esc(r.actId) + '" data-min="-1">\u22121</button>';
+          html += '<button class="btn btn-xs" type="button" data-bact="adj" data-st="' + esc(r.id) + '" data-aid="' + esc(r.actId) + '" data-min="1">+1</button>';
+          html += '<button class="btn btn-xs" type="button" data-bact="adj" data-st="' + esc(r.id) + '" data-aid="' + esc(r.actId) + '" data-min="5">+5</button>';
+          html += '<input class="input input-sm" style="width:68px;" type="number" inputmode="numeric" placeholder="min" data-bbind="adj" data-st="' + esc(r.id) + '" value="' + esc(bubbleAdjustInputs[r.id] || '') + '" />';
+          html += '<button class="btn btn-xs btn-soft" type="button" data-bact="adj-custom" data-st="' + esc(r.id) + '" data-aid="' + esc(r.actId) + '">Apply</button>';
+          html += '</div>';
+        }
+      }
+      html += '</div>';
+    }
+    html += '</div>';
+    if (!inPip && !hasDocPipSupport()) {
+      html += '<div class="muted-note" style="padding:4px 10px 6px;border-top:1px solid var(--ln);background:var(--card);">To keep this + button visible outside the browser, use the Android APK and allow "Display over other apps".</div>';
+    }
+    html += '<div class="bubble-panel-foot">';
+    html += '<button class="btn btn-sm btn-primary" type="button" data-bact="open">Open counter</button>';
+    html += '<button class="btn btn-sm" type="button" data-bact="close">Close</button>';
+    html += '</div>';
+    return html;
+  }
+
   function renderWebBubble(snap) {
     var wrap = document.getElementById('webBubbleWrap');
     if (!wrap) return;
@@ -2031,60 +2206,7 @@
     html += '</button>';
 
     if (bubblePanelOpen) {
-      html += '<div class="bubble-panel">';
-      html += '<div class="bubble-panel-head"><span>Quick Add</span><button class="btn btn-xs btn-soft" style="border-radius:99px;font-size:18px;font-weight:700;" type="button" data-bact="close">\u00d7</button></div>';
-      html += '<div class="bubble-panel-body">';
-      for (var i = 0; i < snap.length; i++) {
-        var r = snap[i];
-        html += '<div class="bubble-row' + (r.alarm ? ' alarm' : '') + '">';
-        html += '<div class="bubble-row-top">';
-        html += '<strong>' + esc(r.name) + '</strong>';
-        html += '<button class="quick-cycle" type="button" data-bact="cycle" data-st="' + esc(r.id) + '">\u27f3 ' + esc(r.actName) + '</button>';
-        html += '</div>';
-
-        if (r.alarm) {
-          html += '<div class="bubble-row-controls"><span style="color:var(--red);font-weight:800;font-size:12px;">TIME\'S UP</span><button class="btn btn-xs btn-danger" type="button" data-bact="stop" data-st="' + esc(r.id) + '" data-aid="' + esc(r.actId) + '">Stop</button></div>';
-        }
-
-        if (r.blocked) {
-          html += '<div class="muted-note">Tap the player in the app</div>';
-        } else if (r.kind === 'game') {
-          html += '<div class="bubble-row-controls">';
-          html += '<button class="btn btn-xs" type="button" data-bact="dec" data-st="' + esc(r.id) + '" data-aid="' + esc(r.actId) + '"' + (r.count <= 0 ? ' disabled' : '') + '>\u2212</button>';
-          html += '<span class="tabular" style="min-width:28px;text-align:center;font-weight:800;">' + r.count + '</span>';
-          html += '<button class="btn btn-xs btn-primary" type="button" data-bact="inc" data-st="' + esc(r.id) + '" data-aid="' + esc(r.actId) + '">+</button>';
-          html += '</div>';
-        } else {
-          // Timed line in bubble (clock between minus and plus + Start/Pause)
-          var tLabel = r.timerStatus === 'idle' ? 'Start' : (r.timerStatus === 'running' ? 'Pause' : 'Resume');
-          var bClockCls = r.alarm ? ' is-alarm' : (r.timerStatus === 'running' ? ' is-running' : (r.timerStatus === 'paused' ? ' is-paused' : ''));
-          var bMinusDis = (r.timerStatus === 'idle' || r.elapsedMs < 60000);
-          html += '<div class="bubble-row-controls">';
-          html += '<button class="btn btn-xs" type="button" data-bact="adj" data-st="' + esc(r.id) + '" data-aid="' + esc(r.actId) + '" data-min="-1"' + (bMinusDis ? ' disabled' : '') + ' aria-label="Subtract 1 minute">\u2212</button>';
-          html += '<span class="bubble-clock tabular' + bClockCls + '">' + Core.formatClock(r.elapsedMs) + '</span>';
-          html += '<button class="btn btn-xs btn-primary" type="button" data-bact="adj" data-st="' + esc(r.id) + '" data-aid="' + esc(r.actId) + '" data-min="1" aria-label="Add 1 minute">+</button>';
-          html += '<button class="btn btn-xs btn-primary" type="button" data-bact="timer" data-st="' + esc(r.id) + '" data-aid="' + esc(r.actId) + '">' + tLabel + '</button>';
-          if (r.paidLeftMs >= 0) {
-            html += '<span class="muted-note tabular">left ' + Core.formatClock(r.paidLeftMs) + '</span>';
-          }
-          html += '</div>';
-          if (r.timerStatus !== 'idle') {
-            html += '<div class="bubble-row-controls">';
-            html += '<button class="btn btn-xs" type="button" data-bact="adj" data-st="' + esc(r.id) + '" data-aid="' + esc(r.actId) + '" data-min="-1">\u22121</button>';
-            html += '<button class="btn btn-xs" type="button" data-bact="adj" data-st="' + esc(r.id) + '" data-aid="' + esc(r.actId) + '" data-min="1">+1</button>';
-            html += '<button class="btn btn-xs" type="button" data-bact="adj" data-st="' + esc(r.id) + '" data-aid="' + esc(r.actId) + '" data-min="5">+5</button>';
-            html += '<input class="input input-sm" style="width:68px;" type="number" inputmode="numeric" placeholder="min" data-bbind="adj" data-st="' + esc(r.id) + '" value="' + esc(bubbleAdjustInputs[r.id] || '') + '" />';
-            html += '<button class="btn btn-xs btn-soft" type="button" data-bact="adj-custom" data-st="' + esc(r.id) + '" data-aid="' + esc(r.actId) + '">Apply</button>';
-            html += '</div>';
-          }
-        }
-        html += '</div>';
-      }
-      html += '</div>';
-      html += '<div class="bubble-panel-foot">';
-      html += '<button class="btn btn-sm btn-primary" type="button" data-bact="open">Open counter</button>';
-      html += '<button class="btn btn-sm" type="button" data-bact="close">Close</button>';
-      html += '</div></div>';
+      html += '<div class="bubble-panel">' + buildBubblePanelInnerHtml(snap, false) + '</div>';
     }
 
     wrap.innerHTML = html;
@@ -2583,7 +2705,10 @@
           var plg4 = getPlugins();
           if (plg4.FloatingBubble) {
             await plg4.FloatingBubble.requestPermission();
+            await syncBubble();
           }
+        } else if (act === 'bubble-popout') {
+          await openBubblePip();
         }
 
         await flushDirty();
@@ -2878,27 +3003,7 @@
     bWrap.addEventListener('click', function (e) {
       var el = e.target.closest('[data-bact]');
       if (!el) return;
-      var bact = el.getAttribute('data-bact');
-      var stId = el.getAttribute('data-st');
-      var aid = el.getAttribute('data-aid');
-      if (bact === 'close') {
-        bubblePanelOpen = false;
-        syncBubble();
-      } else if (bact === 'open') {
-        bubblePanelOpen = false;
-        tab = 'home';
-        render();
-      } else if (bact === 'cycle') {
-        handleBubbleAction({ type: 'cycle', stationId: stId });
-      } else if (bact === 'inc' || bact === 'dec' || bact === 'timer' || bact === 'stop') {
-        handleBubbleAction({ type: bact, stationId: stId, actId: aid });
-      } else if (bact === 'adj') {
-        handleBubbleAction({ type: 'adjust', stationId: stId, actId: aid, value: Number(el.getAttribute('data-min')) });
-      } else if (bact === 'adj-custom') {
-        var val = bubbleAdjustInputs[stId];
-        bubbleAdjustInputs[stId] = '';
-        handleBubbleAction({ type: 'adjust', stationId: stId, actId: aid, value: Number(val) });
-      }
+      handleBubblePanelAction(el);
     });
 
     // Visibility & online/offline
@@ -2907,8 +3012,10 @@
         var now = Date.now();
         checkAlerts(now);
         redrawIfIdle();
+        syncBubble();
         ensureTickLoop();
       } else {
+        syncBubble();
         ensureTickLoop();
         updateWakeLock(Date.now());
       }
@@ -2982,6 +3089,15 @@
             for (var i = 0; i < drained.actions.length; i++) {
               handleBubbleAction(drained.actions[i]);
             }
+          }
+        } catch (e) {}
+      }
+      if (state.settings.floatingBubble && !localStorage.getItem('pz-bubble-perm-hint')) {
+        try {
+          var bPerm = await plugins.FloatingBubble.hasPermission();
+          if (!bPerm || !bPerm.granted) {
+            localStorage.setItem('pz-bubble-perm-hint', '1');
+            toast('Allow "Display over other apps" in Settings to show the + button outside the app', false, 6000);
           }
         } catch (e) {}
       }
