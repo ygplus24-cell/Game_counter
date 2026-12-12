@@ -53,6 +53,8 @@ export default defineConfig(() => {
             'icon-192.png',
             'icon-512.png',
             'icon-maskable-512.png',
+            'screenshot-mobile.png',
+            'screenshot-wide.png',
           ];
           for (const file of staticFiles) {
             const srcFile = path.resolve(__dirname, file);

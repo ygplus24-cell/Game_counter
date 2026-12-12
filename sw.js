@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pz-game-counter-v22';
+const CACHE_NAME = 'pz-game-counter-v23';
 const ASSETS = [
   './',
   './index.html',
@@ -11,7 +11,9 @@ const ASSETS = [
   './alarm.wav',
   './icon-192.png',
   './icon-512.png',
-  './icon-maskable-512.png'
+  './icon-maskable-512.png',
+  './screenshot-mobile.png',
+  './screenshot-wide.png'
 ];
 
 self.addEventListener('install', (event) => {

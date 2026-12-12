@@ -16,7 +16,9 @@ const files = [
   'alarm.wav',
   'icon-192.png',
   'icon-512.png',
-  'icon-maskable-512.png'
+  'icon-maskable-512.png',
+  'screenshot-mobile.png',
+  'screenshot-wide.png'
 ];
 
 fs.mkdirSync(wwwDir, { recursive: true });

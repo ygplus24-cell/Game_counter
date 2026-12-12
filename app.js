@@ -51,6 +51,7 @@
 
   // PWA / ERP runtime state
   var deferredInstallPrompt = null;
+  var installBannerDismissed = localStorage.getItem('pz-install-dismissed') === '1';
   var erpStatus = { state: 'idle', msg: '' }; // 'idle' | 'syncing' | 'ok' | 'err'
   var toastTimer = null;
   var swHadController = !!(navigator.serviceWorker && navigator.serviceWorker.controller);
@@ -65,6 +66,19 @@
 
   function isNative() {
     return !!(window.Capacitor && typeof window.Capacitor.isNativePlatform === 'function' && window.Capacitor.isNativePlatform());
+  }
+
+  function isStandaloneApp() {
+    if (isNative()) return true;
+    try {
+      if (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) return true;
+    } catch (e) {}
+    return window.navigator.standalone === true;
+  }
+
+  function isIOSBrowser() {
+    var ua = (window.navigator && window.navigator.userAgent ? window.navigator.userAgent : '').toLowerCase();
+    return /iphone|ipad|ipod/.test(ua);
   }
 
   function esc(str) {
@@ -1126,6 +1140,19 @@
     var cur = state.settings.currency;
     var html = '';
 
+    if (!isStandaloneApp() && !installBannerDismissed && (deferredInstallPrompt || isIOSBrowser())) {
+      html += '<section class="install-banner">';
+      html += '<div class="install-banner-info"><div class="install-banner-title">Install PlusZone App</div><div class="install-banner-sub">' + (deferredInstallPrompt ? 'Open full-screen offline from your home screen' : 'Add to your iPhone or iPad home screen') + '</div></div>';
+      html += '<div class="install-banner-actions">';
+      if (deferredInstallPrompt) {
+        html += '<button class="btn btn-sm btn-primary" type="button" data-act="install-app">Install</button>';
+      } else {
+        html += '<button class="btn btn-sm btn-primary" type="button" data-act="ios-install-guide">How to install</button>';
+      }
+      html += '<button class="btn-close-x" type="button" data-act="dismiss-install" aria-label="Dismiss install banner">\u00d7</button>';
+      html += '</div></section>';
+    }
+
     // 1. Quick Add Bar at top (3x2 mobile, 6x1 desktop)
     html += '<section class="quick-wrap">';
     html += '<div class="quick-head">';
@@ -1852,6 +1879,15 @@
   function renderSheet() {
     var backdrop = document.getElementById('sheetBackdrop');
     var sheet = document.getElementById('sheet');
+    if (activeStationSheet && activeStationSheet.type === 'ios-install') {
+      backdrop.classList.remove('hidden');
+      sheet.innerHTML = '<div class="sheet-head"><strong>Install on iPhone / iPad</strong><button class="btn-close-x" type="button" data-act="close-sheet" aria-label="Close">\u00d7</button></div>' +
+        '<div class="panel-box">' +
+        '<div style="font-size:14px;line-height:1.5;">1. Tap the <strong>Share</strong> icon in Safari.<br/>2. Scroll down and tap <strong>Add to Home Screen</strong>.<br/>3. Open <strong>Game Counter</strong> from your home screen to run full-screen offline.</div>' +
+        '</div>' +
+        '<button class="btn btn-primary" type="button" data-act="close-sheet">Got it</button>';
+      return;
+    }
     if (activeStationSheet) {
       backdrop.classList.remove('hidden');
       sheet.innerHTML = renderStationSheet(activeStationSheet);
@@ -2101,11 +2137,13 @@
     html += '<div class="chip-row">';
     html += '<button class="btn btn-sm btn-soft" type="button" data-act="export-backup">Export backup</button>';
     html += '<label class="btn btn-sm" style="cursor:pointer;">Import backup<input type="file" accept="application/json,.json" class="hidden" data-act="import-backup" /></label>';
-    if (deferredInstallPrompt) {
+    if (!isStandaloneApp() && deferredInstallPrompt) {
       html += '<button class="btn btn-sm btn-primary" type="button" data-act="install-app">Install app</button>';
+    } else if (!isStandaloneApp() && isIOSBrowser()) {
+      html += '<button class="btn btn-sm btn-primary" type="button" data-act="ios-install-guide">Install on iPhone / iPad</button>';
     }
     html += '</div>';
-    html += '<div class="muted-note">Storage: ' + (DB.usingIndexedDB() ? 'IndexedDB (persistent)' : 'localStorage fallback') + '</div>';
+    html += '<div class="muted-note">Storage: ' + (DB.usingIndexedDB() ? 'IndexedDB (persistent)' : 'localStorage fallback') + (isStandaloneApp() ? ' \u00b7 Running as installed app' : '') + '</div>';
     html += '</section>';
 
     return html;
@@ -2647,9 +2685,23 @@
         } else if (act === 'install-app') {
           if (deferredInstallPrompt) {
             deferredInstallPrompt.prompt();
-            await deferredInstallPrompt.userChoice;
+            var choice = await deferredInstallPrompt.userChoice;
+            if (choice && choice.outcome === 'accepted') {
+              toast('App installed');
+            }
             deferredInstallPrompt = null;
           }
+        } else if (act === 'ios-install-guide') {
+          activeSheetSessionId = null;
+          correctMode = false;
+          activeStationSheet = { stId: null, type: 'ios-install' };
+          renderSheet();
+          return;
+        } else if (act === 'dismiss-install') {
+          installBannerDismissed = true;
+          localStorage.setItem('pz-install-dismissed', '1');
+          render();
+          return;
         } else if (act === 'test-web-sound') {
           playAlertSound();
           toast('Playing alert sound');
@@ -3030,7 +3082,13 @@
     window.addEventListener('beforeinstallprompt', function (e) {
       e.preventDefault();
       deferredInstallPrompt = e;
-      if (tab === 'settings') redrawIfIdle();
+      if (tab === 'home' || tab === 'settings') redrawIfIdle();
+    });
+
+    window.addEventListener('appinstalled', function () {
+      deferredInstallPrompt = null;
+      toast('Installed to home screen');
+      if (tab === 'home' || tab === 'settings') redrawIfIdle();
     });
   }
 

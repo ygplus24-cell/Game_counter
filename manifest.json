@@ -3,12 +3,39 @@
   "name": "PlusZone Game Counter",
   "short_name": "Game Counter",
   "description": "Offline-first gaming shop counter for PlayStation and VR stations.",
+  "lang": "en",
+  "dir": "ltr",
   "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
   "orientation": "portrait",
   "theme_color": "#2e9e5b",
   "background_color": "#eef8f0",
+  "categories": ["utilities", "productivity", "business"],
+  "prefer_related_applications": false,
+  "launch_handler": {
+    "client_mode": "focus-existing"
+  },
+  "edge_side_panel": {
+    "preferred_width": 440
+  },
+  "screenshots": [
+    {
+      "src": "./screenshot-mobile.png",
+      "sizes": "540x960",
+      "type": "image/png",
+      "form_factor": "narrow",
+      "label": "PlusZone Game Counter stations, quick add, and live timers"
+    },
+    {
+      "src": "./screenshot-wide.png",
+      "sizes": "1280x720",
+      "type": "image/png",
+      "form_factor": "wide",
+      "label": "PlusZone Game Counter stations and daily revenue reports"
+    }
+  ],
   "icons": [
     {
       "src": "./icon-192.png",
