@@ -603,7 +603,8 @@
     var snap = buildBubbleSnapshot(Date.now());
     if (plugins.FloatingBubble) {
       try {
-        if (!state.settings.floatingBubble) {
+        var inApp = document.visibilityState === 'visible';
+        if (!state.settings.floatingBubble || inApp) {
           await plugins.FloatingBubble.hide();
           return;
         }
@@ -2089,15 +2090,15 @@
 
     // 5. Floating bubble
     html += '<section class="card plain settings-group"><h3 style="margin:0;">Floating bubble</h3>';
-    html += '<label class="toggle-row"><span>Show floating bubble</span><input type="checkbox" data-set="floatingBubble"' + (stg.floatingBubble ? ' checked' : '') + ' /></label>';
+    html += '<label class="toggle-row"><span>Show bubble when outside app</span><input type="checkbox" data-set="floatingBubble"' + (stg.floatingBubble ? ' checked' : '') + ' /></label>';
     if (plugins.FloatingBubble) {
       html += '<button class="btn btn-sm btn-primary" type="button" data-act="bubble-perm">Allow "Display over other apps"</button>';
-      html += '<div class="muted-note">Grant Display over other apps so the + button stays on screen when you leave the app.</div>';
+      html += '<div class="muted-note">Hidden while inside the app. Grant Display over other apps so the + button appears automatically when you leave the app.</div>';
     } else if (hasDocPipSupport()) {
       html += '<button class="btn btn-sm btn-primary" type="button" data-act="bubble-popout">Float outside app</button>';
-      html += '<div class="muted-note">Opens an always-on-top Quick Add window that stays visible over other apps.</div>';
+      html += '<div class="muted-note">Opens an always-on-top Quick Add window outside the app without showing any button over your home screen.</div>';
     } else {
-      html += '<div class="muted-note">Mobile browsers only allow floating buttons inside the tab. To display this + button when you leave the app on Android, use the Android APK with "Display over other apps" enabled.</div>';
+      html += '<div class="muted-note">No + button is shown inside the app. Standard mobile browsers block drawing over other apps; to display the + bubble outside the app on Android, use the Android APK with "Display over other apps" enabled.</div>';
     }
     html += '</section>';
 
@@ -2218,36 +2219,12 @@
     return html;
   }
 
-  function renderWebBubble(snap) {
+  function renderWebBubble() {
     var wrap = document.getElementById('webBubbleWrap');
     if (!wrap) return;
-    if (!state.settings.floatingBubble) {
-      wrap.classList.add('hidden');
-      wrap.innerHTML = '';
-      return;
-    }
-
-    wrap.classList.remove('hidden');
-    var pos = state.settings.bubblePos || { x: 0, y: 200 };
-    var maxX = Math.max(8, window.innerWidth - 68);
-    var maxY = Math.max(56, window.innerHeight - 130);
-    var bx = Math.max(8, Math.min(maxX, pos.x));
-    var by = Math.max(56, Math.min(maxY, pos.y));
-    wrap.style.left = bx + 'px';
-    wrap.style.top = by + 'px';
-
-    var alarmCount = snap.filter(function (x) { return x.alarm; }).length;
-    var html = '<button id="webBubbleFab" class="bubble-fab" type="button" aria-label="Quick Add Bubble">+';
-    if (alarmCount > 0) {
-      html += '<span class="bubble-badge tabular">' + alarmCount + '</span>';
-    }
-    html += '</button>';
-
-    if (bubblePanelOpen) {
-      html += '<div class="bubble-panel">' + buildBubblePanelInnerHtml(snap, false) + '</div>';
-    }
-
-    wrap.innerHTML = html;
+    bubblePanelOpen = false;
+    wrap.classList.add('hidden');
+    wrap.innerHTML = '';
   }
 
   // ---- Event Delegation ----

@@ -5,6 +5,8 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.Settings;
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
@@ -21,6 +23,7 @@ public class FloatingBubblePlugin extends Plugin {
     private static FloatingBubblePlugin activeInstance;
     private static final String PREFS = "pz_bubble_prefs";
     private static final String KEY_PENDING = "pending_actions";
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     @Override
     public void load() {
@@ -79,7 +82,7 @@ public class FloatingBubblePlugin extends Plugin {
     @PluginMethod
     public void show(PluginCall call) {
         String data = call.getString("data", "[]");
-        getActivity().runOnUiThread(() -> {
+        mainHandler.post(() -> {
             BubbleController.getInstance(getContext()).show(data);
             call.resolve();
         });
@@ -87,7 +90,7 @@ public class FloatingBubblePlugin extends Plugin {
 
     @PluginMethod
     public void hide(PluginCall call) {
-        getActivity().runOnUiThread(() -> {
+        mainHandler.post(() -> {
             BubbleController.getInstance(getContext()).hide();
             call.resolve();
         });
@@ -96,7 +99,7 @@ public class FloatingBubblePlugin extends Plugin {
     @PluginMethod
     public void update(PluginCall call) {
         String data = call.getString("data", "[]");
-        getActivity().runOnUiThread(() -> {
+        mainHandler.post(() -> {
             BubbleController.getInstance(getContext()).update(data);
             call.resolve();
         });
