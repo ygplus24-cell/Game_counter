@@ -19,7 +19,7 @@ check(() => {
   assert.strictEqual(def.currency, 'ETB');
   assert.strictEqual(def.interval, 10);
   assert.strictEqual(def.floatingBubble, true);
-  assert.strictEqual(def.layout, 5);
+  assert.strictEqual(def.layout, 6);
   assert.deepStrictEqual(def.stations.map(s => s.id), ['ps5-1', 'ps5-2', 'ps4-1', 'ps4-2', 'ps4-3', 'vr']);
   assert.strictEqual(def.stations[5].loserPays, false);
   assert.strictEqual(def.stations[0].loserPays, false);
@@ -30,8 +30,14 @@ check(() => {
     assert.ok(fc);
     assert.strictEqual(fc.billing, 'both');
   }
-  assert.strictEqual(def.erp.projectId, '');
-  assert.strictEqual(def.erp.apiKey, '');
+  assert.strictEqual(def.erp.enabled, true);
+  assert.strictEqual(def.erp.projectId, 'gen-lang-client-0153646909');
+  assert.strictEqual(def.erp.apiKey, 'AIzaSyCxEIQmh5Ym5R3X3bt8ZRp0YlaNvO3cT94');
+  assert.strictEqual(def.erp.databaseId, 'ai-studio-pluszonefinancee-81b56110-6dcb-4d53-93e5-bd5cf918283');
+  assert.strictEqual(def.erp.collection, 'erp_state');
+  assert.strictEqual(def.erp.docId, 'main');
+  assert.strictEqual(def.erp.category, 'Game Revenue');
+  assert.strictEqual(def.erp.branch, 'Main Branch');
 });
 
 check(() => {
@@ -41,9 +47,17 @@ check(() => {
     assert.strictEqual(m.business, 'PlusZone');
     assert.strictEqual(m.interval, 10);
     assert.strictEqual(m.stations.length, 6);
-    assert.strictEqual(m.layout, 5);
+    assert.strictEqual(m.layout, 6);
   }
-  // Migration from old layout + valid overrides
+  // Migration from old layout without custom ERP fills in Plus Game Zone ERP
+  const mLegacyEmpty = Core.mergeSettings({ layout: 5, erp: { enabled: false, projectId: '', databaseId: '(default)', category: 'Daily Income' } });
+  assert.strictEqual(mLegacyEmpty.erp.enabled, true);
+  assert.strictEqual(mLegacyEmpty.erp.projectId, 'gen-lang-client-0153646909');
+  assert.strictEqual(mLegacyEmpty.erp.databaseId, 'ai-studio-pluszonefinancee-81b56110-6dcb-4d53-93e5-bd5cf918283');
+  assert.strictEqual(mLegacyEmpty.erp.category, 'Game Revenue');
+  assert.strictEqual(mLegacyEmpty.erp.branch, 'Main Branch');
+
+  // Migration from old layout + valid custom ERP overrides
   const m2 = Core.mergeSettings({
     layout: 2,
     business: '  MyShop  ',
@@ -52,7 +66,7 @@ check(() => {
     extraAmounts: [10, -5, 20, 30, 40, 50, 60, 70, 80, 90],
     erp: { enabled: true, projectId: 'proj-1', collection: 123 }
   });
-  assert.strictEqual(m2.layout, 5);
+  assert.strictEqual(m2.layout, 6);
   assert.strictEqual(m2.business, 'MyShop');
   assert.strictEqual(m2.interval, 15);
   assert.strictEqual(m2.carMode, 'time');
@@ -310,6 +324,16 @@ check(() => {
   assert.strictEqual(j2.joined, true);
   // ps5-1:fc-single had price 20 on both -> combined count = 5
   assert.strictEqual(j2.session.items['ps5-1:fc-single'].count, 5);
+
+  // Manage moved charges (+/- on moved game count and moved timer minutes, even if moved to a station without that activity)
+  Core.adjustCount(st, 'ps4-1', null, 1, T0 + 10 * 60000, 'ps5-1:fc-single');
+  assert.strictEqual(j2.session.items['ps5-1:fc-single'].count, 6);
+  Core.adjustCount(st, 'ps4-1', null, -1, T0 + 10 * 60000, 'ps5-1:fc-single');
+  assert.strictEqual(j2.session.items['ps5-1:fc-single'].count, 5);
+  Core.adjustTime(st, 'ps4-1', null, 2, T0 + 10 * 60000, 'ps5-1:gta6');
+  assert.strictEqual(Core.itemMs(j2.session.items['ps5-1:gta6'], T0 + 10 * 60000), 7 * 60000);
+  Core.adjustTime(st, 'ps4-1', null, -1, T0 + 10 * 60000, 'ps5-1:gta6');
+  assert.strictEqual(Core.itemMs(j2.session.items['ps5-1:gta6'], T0 + 10 * 60000), 6 * 60000);
 });
 
 // 8. Finish (discard empty, completed totals, paid/unpaid) & corrections/audit
@@ -322,10 +346,14 @@ check(() => {
   assert.strictEqual(Core.findSession(st, emptyId), null);
 
   Core.adjustCount(st, 'vr', 'vr', 2, T0 + 2000); // 60
-  const fin = Core.finishSession(st, 'vr', false, T0 + 5000);
+  assert.throws(() => Core.finishSession(st, 'vr', false, T0 + 5000), /Customer name is required/);
+  assert.throws(() => Core.finishSession(st, 'vr', false, T0 + 5000, '', '', '   '), /Customer name is required/);
+  const fin = Core.finishSession(st, 'vr', false, T0 + 5000, '', '', '  Abebe  ');
   assert.strictEqual(fin.discarded, false);
   assert.strictEqual(fin.session.total, 60);
   assert.strictEqual(fin.session.paid, false);
+  assert.strictEqual(fin.session.customerName, 'Abebe');
+  assert.ok(Core.logText(fin.session.log[fin.session.log.length - 1]).includes('Abebe'));
 
   assert.throws(() => Core.correctSession(st, fin.session.id, { items: { 'vr:vr': { count: 3 } } }, '', T0 + 6000), /Reason is required/);
   assert.throws(() => Core.correctSession(st, fin.session.id, { items: { 'vr:vr': { count: 2 } } }, 'no change', T0 + 6000), /Nothing was changed/);
@@ -351,7 +379,7 @@ check(() => {
 
   Core.adjustCount(st, 'vr', 'vr', 2, sun); // 60 unpaid, 20 deposit
   Core.addDeposit(st, 'vr', 20, sun);
-  Core.finishSession(st, 'vr', false, sun + 1000);
+  Core.finishSession(st, 'vr', false, sun + 1000, '', '', 'Kebede');
 
   const rep = Core.buildReport(st.sessions, rng.startMs, rng.endMs);
   assert.strictEqual(rep.collected, 40);
@@ -441,8 +469,9 @@ async function runErpTests() {
       }
       lastCommitBody = JSON.parse(init.body);
       const upd = lastCommitBody.writes[0].update.fields;
-      serverDoc.fields.transactions = upd.transactions;
-      serverDoc.fields.auditLogs = upd.auditLogs;
+      if (upd.transactions) serverDoc.fields.transactions = upd.transactions;
+      if (upd.receivables) serverDoc.fields.receivables = upd.receivables;
+      if (upd.auditLogs) serverDoc.fields.auditLogs = upd.auditLogs;
       serverDoc.updateTime = '2026-12-10T10:01:00Z';
       return { ok: true, status: 200, text: async () => JSON.stringify({ writeResults: [{}] }) };
     }
@@ -565,6 +594,301 @@ async function runErpTests() {
     assert.strictEqual(activePs5.items['ps5-1:gta6'].billing, 'time');
     assert.throws(() => Core.setMode(stGta, 'ps5-1', 'gta6', 'game', T0), /does not support game mode/);
     assert.throws(() => Core.setMode(stGta, 'ps4-1', 'gta5', 'game', T0), /does not support game mode/);
+  });
+
+  // Payment wallets (Cash, Telebirr, CBE, E-birr) on finish, setPaid, correctSession, report, and ERP alias mapping
+  check(() => {
+    const st = Core.createState(null, []);
+    Core.ensureActiveSessions(st, T0);
+    const wallets = Core.availableWallets(st.settings);
+    assert.deepStrictEqual(wallets.map(w => w.name), ['Cash', 'Telebirr', 'CBE', 'E-birr']);
+
+    Core.adjustCount(st, 'ps5-1', 'fc-single', 2, T0 + 1000); // 40 Telebirr
+    const finTel = Core.finishSession(st, 'ps5-1', true, T0 + 2000, 'telebirr', 'Telebirr');
+    assert.strictEqual(finTel.session.walletId, 'telebirr');
+    assert.strictEqual(finTel.session.walletName, 'Telebirr');
+    assert.ok(Core.logText(finTel.session.log[finTel.session.log.length - 1]).includes('Telebirr'));
+
+    Core.adjustCount(st, 'ps5-2', 'fc-single', 3, T0 + 3000); // 60 CBE
+    const finCbe = Core.finishSession(st, 'ps5-2', true, T0 + 4000, 'cbe');
+    assert.strictEqual(finCbe.session.walletId, 'cbe');
+    assert.strictEqual(finCbe.session.walletName, 'CBE');
+
+    Core.adjustCount(st, 'vr', 'vr', 1, T0 + 5000); // 30 Unpaid -> then paid via E-birr
+    const finUnpaid = Core.finishSession(st, 'vr', false, T0 + 6000, 'ebirr', '', 'Dawit');
+    assert.strictEqual(finUnpaid.session.paid, false);
+    assert.strictEqual(finUnpaid.session.customerName, 'Dawit');
+    assert.strictEqual(finUnpaid.session.walletId, undefined);
+    Core.setPaid(st, finUnpaid.session.id, true, T0 + 7000, 'ebirr');
+    assert.strictEqual(finUnpaid.session.walletId, 'ebirr');
+    assert.strictEqual(finUnpaid.session.walletName, 'E-birr');
+    assert.strictEqual(finUnpaid.session.customerName, 'Dawit');
+
+    // Marking a paid session without customerName back to unpaid requires a customer name
+    assert.throws(() => Core.setPaid(st, finTel.session.id, false, T0 + 7500), /Customer name is required/);
+    Core.setPaid(st, finTel.session.id, false, T0 + 7600, '', 'Yonas');
+    assert.strictEqual(finTel.session.paid, false);
+    assert.strictEqual(finTel.session.customerName, 'Yonas');
+    assert.throws(() => Core.correctSession(st, finTel.session.id, { customerName: '' }, 'Clear name', T0 + 7700), /Customer name is required/);
+    assert.deepStrictEqual(Core.recentCustomerNames(st.sessions, 5), ['Dawit', 'Yonas']);
+
+    // Correct wallet from CBE to Cash
+    Core.correctSession(st, finCbe.session.id, { walletId: 'cash' }, 'Customer paid cash', T0 + 8000);
+    assert.strictEqual(finCbe.session.walletId, 'cash');
+    assert.strictEqual(finCbe.session.walletName, 'Cash');
+
+    const dayRng = Core.reportRange('day', Core.formatDateInput(T0), null, null, T0);
+    const rep = Core.buildReport(st.sessions, dayRng.startMs, dayRng.endMs, st.settings);
+    assert.strictEqual(rep.collected, 90);
+    assert.strictEqual(rep.unpaid, 40);
+    assert.deepStrictEqual(
+      rep.byWallet.map(w => [w.name, w.amount]),
+      [['Cash', 60], ['E-birr', 30]]
+    );
+  });
+
+  // ERP alias resolution & Plus Game Zone transaction/audit shape
+  const defCfg = Core.defaultSettings().erp;
+  const built = ERP.buildTransaction(
+    { id: 'S-LOCAL-1', stationId: 'ps5-1', items: {}, paid: true, walletId: 'telebirr', walletName: 'Telebirr', customerName: 'Dawit', finishedAt: T0 },
+    defCfg,
+    40,
+    1,
+    T0
+  );
+  assert.strictEqual(built.tx.id, 'tx-counter-S-LOCAL-1');
+  assert.strictEqual(built.tx.category, 'Game Revenue');
+  assert.strictEqual(built.tx.branch, 'Main Branch');
+  assert.strictEqual(built.tx.refType, 'GAME_SESSION');
+  assert.strictEqual(built.tx.refId, 'ps5-1');
+  assert.ok(built.tx.notes.includes('customer: Dawit'));
+  assert.strictEqual(built.audit.id, 'audit-counter-S-LOCAL-1');
+  assert.strictEqual(built.audit.entityId, 'tx-counter-S-LOCAL-1');
+  assert.strictEqual(built.audit.branch, 'Main Branch');
+
+  const aliasPush = await ERP.push(cfg, [built], 'Op', { fetch: mockFetch, now: T0 });
+  assert.strictEqual(aliasPush.txIds[0], 'tx-counter-S-LOCAL-1');
+  checks++;
+
+  // Receivables grouping, partial/full collection, customer phone, report byCustomer, and ERP receivable sync
+  const stRec = Core.createState(null, []);
+  Core.ensureActiveSessions(stRec, T0);
+  Core.adjustCount(stRec, 'ps5-1', 'fc-single', 3, T0 + 100); // 60 -> unpaid 0 deposit
+  const fRec1 = Core.finishSession(stRec, 'ps5-1', false, T0 + 200, '', '', 'Abebe', '0911223344');
+  assert.strictEqual(fRec1.session.customerPhone, '0911223344');
+  assert.strictEqual(Core.receivableBalance(fRec1.session), 60);
+
+  Core.adjustCount(stRec, 'ps5-2', 'fc-single', 2, T0 + 300); // 40 -> same customer case-insensitive
+  Core.addDeposit(stRec, 'ps5-2', 10, T0 + 350);
+  const fRec2 = Core.finishSession(stRec, 'ps5-2', false, T0 + 400, '', '', 'abebe');
+  assert.strictEqual(Core.receivableBalance(fRec2.session), 30);
+
+  let recGrp = Core.buildReceivables(stRec.sessions);
+  assert.strictEqual(recGrp.count, 2);
+  assert.strictEqual(recGrp.totalDue, 90);
+  assert.strictEqual(recGrp.customers.length, 1);
+  assert.strictEqual(recGrp.customers[0].due, 90);
+  assert.strictEqual(recGrp.customers[0].phone, '0911223344');
+  const recentRecCust = Core.recentCustomers(stRec.sessions, 5);
+  assert.strictEqual(recentRecCust[0].openDue, 90);
+  assert.strictEqual(recentRecCust[0].phone, '0911223344');
+
+  const dayRngRec = Core.reportRange('day', Core.formatDateInput(T0), null, null, T0);
+  const repRec = Core.buildReport(stRec.sessions, dayRngRec.startMs, dayRngRec.endMs, stRec.settings);
+  assert.strictEqual(repRec.unpaid, 90);
+  assert.strictEqual(repRec.byCustomer.length, 1);
+  assert.strictEqual(repRec.byCustomer[0].amount, 90);
+
+  // 0-deposit unpaid session is pending receivable sync even with delta === 0
+  assert.strictEqual(Core.erpDelta(fRec1.session), 0);
+  assert.strictEqual(Core.erpPendingReceivables(stRec.sessions, cfg).length, 2);
+
+  // Push 0-deposit receivable to ERP
+  const builtRec1 = ERP.buildReceivable(fRec1.session, defCfg, T0 + 500);
+  assert.strictEqual(builtRec1.rec.id, 'rec-counter-' + fRec1.session.id);
+  assert.strictEqual(builtRec1.rec.status, 'UNPAID');
+  assert.strictEqual(builtRec1.rec.remainingAmount, 60);
+  assert.strictEqual(builtRec1.rec.customerPhone, '0911223344');
+
+  const recPush1 = await ERP.push(cfg, [], 'Op', { fetch: mockFetch, now: T0 + 500, receivables: [builtRec1] });
+  assert.deepStrictEqual(recPush1.recIds, [builtRec1.rec.id]);
+  assert.deepStrictEqual(lastCommitBody.writes[0].updateMask.fieldPaths, ['transactions', 'receivables', 'auditLogs', 'updatedAt', 'updatedBy']);
+  fRec1.session.erp = { sent: 0, txIds: [], recSig: Core.erpReceivableSig(fRec1.session) };
+
+  // Partial payment 25 ETB via Telebirr
+  assert.throws(() => Core.payReceivable(stRec, fRec1.session.id, 100, T0 + 600, 'telebirr'), /exceeds remaining balance/);
+  const partRes = Core.payReceivable(stRec, fRec1.session.id, 25, T0 + 600, 'telebirr');
+  assert.strictEqual(partRes.settled, false);
+  assert.strictEqual(partRes.remaining, 35);
+  assert.strictEqual(Core.erpDelta(fRec1.session), 25);
+  assert.strictEqual(Core.erpPendingReceivables(stRec.sessions, cfg).length, 2); // fRec1 changed from UNPAID -> PARTIAL
+
+  // Push partial payment tx + updated receivable (upserts in place!)
+  const partTx = ERP.buildTransaction(fRec1.session, defCfg, 25, 1, T0 + 600);
+  const partRecBuilt = ERP.buildReceivable(fRec1.session, defCfg, T0 + 600);
+  assert.strictEqual(partRecBuilt.rec.status, 'PARTIAL');
+  assert.strictEqual(partRecBuilt.rec.paidAmount, 25);
+  assert.strictEqual(partRecBuilt.rec.remainingAmount, 35);
+  await ERP.push(cfg, [partTx], 'Op', { fetch: mockFetch, now: T0 + 600, receivables: [partRecBuilt] });
+  fRec1.session.erp = { sent: 25, txIds: [partTx.tx.id], recSig: Core.erpReceivableSig(fRec1.session) };
+
+  // Remaining 35 ETB settled via CBE
+  const fullRes = Core.payReceivable(stRec, fRec1.session.id, 35, T0 + 700, 'cbe');
+  assert.strictEqual(fullRes.settled, true);
+  assert.strictEqual(fRec1.session.paid, true);
+  assert.strictEqual(fRec1.session.walletId, 'cbe');
+  assert.strictEqual(Core.receivableBalance(fRec1.session), 0);
+  assert.strictEqual(Core.erpDelta(fRec1.session), 35);
+
+  const settleTx = ERP.buildTransaction(fRec1.session, defCfg, 35, 2, T0 + 700);
+  const settleRecBuilt = ERP.buildReceivable(fRec1.session, defCfg, T0 + 700);
+  assert.strictEqual(settleRecBuilt.rec.status, 'PAID');
+  assert.strictEqual(settleRecBuilt.rec.remainingAmount, 0);
+  await ERP.push(cfg, [settleTx], 'Op', { fetch: mockFetch, now: T0 + 700, receivables: [settleRecBuilt] });
+  const afterRecDoc = ERP.fromFields(serverDoc.fields);
+  const recEntries = afterRecDoc.receivables.filter(r => r.id === builtRec1.rec.id);
+  assert.strictEqual(recEntries.length, 1); // upserted cleanly without duplicating
+  assert.strictEqual(recEntries[0].status, 'PAID');
+  assert.strictEqual(recEntries[0].paidAmount, 60);
+
+  // Correcting phone updates audit trail
+  Core.correctSession(stRec, fRec2.session.id, { customerPhone: '0922334455' }, 'Added phone', T0 + 800);
+  assert.strictEqual(fRec2.session.customerPhone, '0922334455');
+  checks++;
+
+  // Saved receivable customers directory, auto-remembering, search filter, and ERP customer sync
+  check(() => {
+    const stCust = Core.createState(null, []);
+    Core.ensureActiveSessions(stCust, T0);
+
+    // Explicitly save a customer before any session
+    assert.strictEqual(Core.rememberCustomer(stCust.settings, 'Dawit', '0911111111', T0), true);
+    assert.strictEqual(stCust.settings.customers.length, 1);
+    assert.strictEqual(stCust.settings.customers[0].phone, '0911111111');
+
+    // Re-remembering same name without phone preserves existing phone and avoids duplicate
+    Core.rememberCustomer(stCust.settings, 'dawit', '', T0 + 100);
+    assert.strictEqual(stCust.settings.customers.length, 1);
+    assert.strictEqual(stCust.settings.customers[0].phone, '0911111111');
+
+    // Finish unpaid session auto-remembers new customer
+    Core.adjustCount(stCust, 'ps5-1', 'fc-single', 2, T0 + 200); // 40
+    Core.finishSession(stCust, 'ps5-1', false, T0 + 300, '', '', 'Yonas', '0922222222');
+    assert.strictEqual(stCust.settings.customers.length, 2);
+    assert.strictEqual(stCust.settings.customers[0].name, 'Yonas');
+
+    // setPaid(..., false, ...) and correctSession({ customerName }) also remember customers
+    Core.adjustCount(stCust, 'ps5-2', 'fc-single', 1, T0 + 400); // 20
+    const paidFin = Core.finishSession(stCust, 'ps5-2', true, T0 + 500, 'cash');
+    Core.setPaid(stCust, paidFin.session.id, false, T0 + 600, '', 'Hanna', '0933333333');
+    assert.ok(stCust.settings.customers.some(c => c.name === 'Hanna' && c.phone === '0933333333'));
+
+    Core.correctSession(stCust, paidFin.session.id, { customerName: 'Samuel', customerPhone: '0944444444' }, 'Updated customer', T0 + 700);
+    assert.ok(stCust.settings.customers.some(c => c.name === 'Samuel' && c.phone === '0944444444'));
+
+    // mergeSettings preserves customers cleanly across reloads & backups
+    const reloadedSettings = Core.mergeSettings(JSON.parse(JSON.stringify(stCust.settings)));
+    assert.strictEqual(reloadedSettings.customers.length, 4);
+
+    // savedCustomers lists all remembered + openDue, and filters by name or phone
+    const allSaved = Core.savedCustomers(reloadedSettings, stCust.sessions, '');
+    assert.strictEqual(allSaved.length, 4);
+    const yonasMatch = Core.savedCustomers(reloadedSettings, stCust.sessions, 'yon');
+    assert.strictEqual(yonasMatch.length, 1);
+    assert.strictEqual(yonasMatch[0].name, 'Yonas');
+    assert.strictEqual(yonasMatch[0].openDue, 40);
+    const phoneMatch = Core.savedCustomers(reloadedSettings, stCust.sessions, '091111');
+    assert.strictEqual(phoneMatch.length, 1);
+    assert.strictEqual(phoneMatch[0].name, 'Dawit');
+
+    // forgetCustomer removes case-insensitively
+    assert.strictEqual(Core.forgetCustomer(reloadedSettings, 'DAWIT'), true);
+    assert.strictEqual(reloadedSettings.customers.length, 3);
+    assert.strictEqual(Core.forgetCustomer(reloadedSettings, 'missing'), false);
+
+    // syncSavedCustomers merges session history + ERP customers without duplicates
+    assert.strictEqual(Core.syncSavedCustomers(reloadedSettings, stRec.sessions, [
+      { name: 'Yonas', phone: '', updatedAt: T0 },
+      { name: 'Bekele', phone: '0955555555', updatedAt: T0 + 900 }
+    ]), true);
+    assert.ok(reloadedSettings.customers.some(c => c.name === 'Bekele' && c.phone === '0955555555'));
+    assert.ok(reloadedSettings.customers.some(c => c.name.toLowerCase() === 'abebe' && c.phone === '0922334455'));
+  });
+
+  // ERP.test returns deduplicated customers from receivables
+  const testWithRecRes = await ERP.test(cfg, { fetch: mockFetch });
+  assert.ok(Array.isArray(testWithRecRes.customers));
+  assert.ok(testWithRecRes.customers.some(c => c.name === 'Abebe' && c.phone === '0911223344'));
+  checks++;
+
+  // Exact-minute billing: setBillByMinute, logTimeFinished, timerAction billByMinute, moveSession, correctSession
+  check(() => {
+    const stExact = Core.createState(null, []);
+    Core.ensureActiveSessions(stExact, T0);
+
+    // PS5 1 GTA 6 is 30 ETB / 10 min => 7 min exact = 21 ETB, 8 min exact = 24 ETB
+    Core.timerAction(stExact, 'ps5-1', 'gta6', 'start', T0, 0);
+    let active5 = Core.activeSessionFor(stExact, 'ps5-1');
+    let gtaIt = active5.items['ps5-1:gta6'];
+    // Default block billing charges full 10-min block (30 ETB) at 7 min
+    assert.strictEqual(Core.itemCharge(gtaIt, T0 + 7 * 60000).total, 30);
+
+    // Enabling exact minute billing charges 7 * 3 = 21 ETB, and 8 * 3 = 24 ETB
+    Core.setBillByMinute(stExact, 'ps5-1', 'gta6', true, T0 + 7 * 60000);
+    const ch7 = Core.itemCharge(gtaIt, T0 + 7 * 60000);
+    assert.strictEqual(ch7.billByMinute, true);
+    assert.strictEqual(ch7.billedMin, 7);
+    assert.strictEqual(ch7.total, 21);
+    const ch8 = Core.itemCharge(gtaIt, T0 + 8 * 60000);
+    assert.strictEqual(ch8.billedMin, 8);
+    assert.strictEqual(ch8.total, 24);
+
+    // Finishing with { billByMinute: false } switches back to block billing cleanly
+    Core.timerAction(stExact, 'ps5-1', 'gta6', 'finish', T0 + 7 * 60000, { billByMinute: false });
+    assert.strictEqual(Core.itemCharge(gtaIt, T0 + 7 * 60000).total, 30);
+
+    // Starting and finishing FC27 on PS5 1 (20/10) with billByMinute: true for 8m => 16 ETB
+    Core.setMode(stExact, 'ps5-1', 'fc-single', 'time', T0 + 7 * 60000);
+    Core.timerAction(stExact, 'ps5-1', 'fc-single', 'start', T0 + 7 * 60000, { backMin: 0, billByMinute: true });
+    Core.timerAction(stExact, 'ps5-1', 'fc-single', 'finish', T0 + 15 * 60000);
+    assert.strictEqual(Core.itemCharge(active5.items['ps5-1:fc-single'], T0 + 15 * 60000).total, 16);
+
+    // Both GTA 6 (30) + FC27 (16) = 46 ETB in session total
+    assert.strictEqual(Core.sessionTotal(active5, T0 + 15 * 60000), 46);
+
+    // PS4 2 FC27 (15 ETB / 10 min): logTimeFinished 7 min exact => 10.5 ETB
+    Core.setMode(stExact, 'ps4-2', 'fc-single', 'time', T0);
+    assert.throws(() => Core.logTimeFinished(stExact, 'ps4-2', 'fc-single', 0, T0), /between 1 and 600/);
+    const logged = Core.logTimeFinished(stExact, 'ps4-2', 'fc-single', 7, T0, { billByMinute: true });
+    assert.strictEqual(Core.timerStatus(logged), 'done');
+    assert.strictEqual(Core.itemCharge(logged, T0).total, 10.5);
+    const sPs42 = Core.activeSessionFor(stExact, 'ps4-2');
+    assert.ok(Core.logText(sPs42.log[sPs42.log.length - 1]).includes('logged 7 min (exact min)'));
+
+    // Already-started line rejects logTimeFinished
+    assert.throws(() => Core.logTimeFinished(stExact, 'ps4-2', 'fc-single', 5, T0), /already started/);
+
+    // moveSession preserves separate lines when billByMinute differs on the exact same item key
+    Core.setMode(stExact, 'ps4-3', 'fc-single', 'time', T0);
+    Core.logTimeFinished(stExact, 'ps4-3', 'fc-single', 10, T0, { billByMinute: false });
+    const sPs43 = Core.activeSessionFor(stExact, 'ps4-3');
+    Core.moveSession(stExact, sPs42.id, 'ps4-3', T0 + 1000);
+    assert.strictEqual(Core.sessionTotal(sPs43, T0 + 1000), 25.5); // 15 block + 10.5 exact
+    // Now start a fresh session on ps4-2 with block billing (billByMinute: false) and move it to ps4-3 too
+    Core.setMode(stExact, 'ps4-2', 'fc-single', 'time', T0 + 2000);
+    Core.logTimeFinished(stExact, 'ps4-2', 'fc-single', 10, T0 + 2000, { billByMinute: false });
+    const sPs42b = Core.activeSessionFor(stExact, 'ps4-2');
+    Core.moveSession(stExact, sPs42b.id, 'ps4-3', T0 + 3000);
+    assert.strictEqual(Core.sessionTotal(sPs43, T0 + 3000), 40.5); // 15 + 10.5 exact + 15 block kept separate
+
+    // correctSession can toggle billByMinute and records audit diff
+    const finExact = Core.finishSession(stExact, 'ps5-1', true, T0 + 20 * 60000, 'cash');
+    assert.strictEqual(finExact.session.total, 46);
+    Core.correctSession(stExact, finExact.session.id, {
+      items: { 'ps5-1:gta6': { billByMinute: true } }
+    }, 'Player only played 7 min', T0 + 21 * 60000);
+    assert.strictEqual(finExact.session.total, 37); // 21 + 16
+    assert.ok(finExact.session.audit[0].changes.some(c => c.field.includes('billing') && c.to === 'exact min'));
   });
 }
 

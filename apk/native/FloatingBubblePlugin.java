@@ -23,11 +23,35 @@ public class FloatingBubblePlugin extends Plugin {
     private static FloatingBubblePlugin activeInstance;
     private static final String PREFS = "pz_bubble_prefs";
     private static final String KEY_PENDING = "pending_actions";
+    private static final String KEY_ENABLED = "bubble_enabled";
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private volatile boolean bubbleEnabled = true;
 
     @Override
     public void load() {
         activeInstance = this;
+        SharedPreferences sp = getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        bubbleEnabled = sp.getBoolean(KEY_ENABLED, true);
+    }
+
+    @Override
+    protected void handleOnPause() {
+        super.handleOnPause();
+        if (bubbleEnabled && (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(getContext()))) {
+            mainHandler.post(() -> {
+                BubbleController.getInstance(getContext()).showLast();
+                FloatingBubbleService.start(getContext(), null);
+            });
+        }
+    }
+
+    @Override
+    protected void handleOnResume() {
+        super.handleOnResume();
+        mainHandler.post(() -> {
+            FloatingBubbleService.stop(getContext());
+            BubbleController.getInstance(getContext()).hide();
+        });
     }
 
     public static void dispatchAction(Context ctx, String type, String stationId, String actId, Object value) {
@@ -40,11 +64,19 @@ public class FloatingBubblePlugin extends Plugin {
         } catch (JSONException ignored) {}
 
         if (activeInstance != null && activeInstance.getBridge() != null) {
-            try {
-                JSObject js = JSObject.fromJSONObject(obj);
-                activeInstance.notifyListeners("bubbleAction", js);
-                return;
-            } catch (Exception ignored) {}
+            new Handler(Looper.getMainLooper()).post(() -> {
+                try {
+                    if (activeInstance != null && activeInstance.getBridge() != null) {
+                        if (activeInstance.getBridge().getWebView() != null) {
+                            activeInstance.getBridge().getWebView().onResume();
+                            activeInstance.getBridge().getWebView().resumeTimers();
+                        }
+                        JSObject js = JSObject.fromJSONObject(obj);
+                        activeInstance.notifyListeners("bubbleAction", js);
+                    }
+                } catch (Exception ignored) {}
+            });
+            return;
         }
 
         SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
@@ -56,7 +88,7 @@ public class FloatingBubblePlugin extends Plugin {
         } catch (JSONException ignored) {}
 
         Intent launch = new Intent(ctx, MainActivity.class);
-        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
         ctx.startActivity(launch);
     }
 
@@ -80,10 +112,31 @@ public class FloatingBubblePlugin extends Plugin {
     }
 
     @PluginMethod
+    public void setConfig(PluginCall call) {
+        boolean enabled = call.getBoolean("enabled", true);
+        String data = call.getString("data", "[]");
+        bubbleEnabled = enabled;
+        getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putBoolean(KEY_ENABLED, enabled).apply();
+        mainHandler.post(() -> {
+            BubbleController.getInstance(getContext()).setSnapshot(data);
+            if (!enabled) {
+                FloatingBubbleService.stop(getContext());
+                BubbleController.getInstance(getContext()).hide();
+            }
+            call.resolve();
+        });
+    }
+
+    @PluginMethod
     public void show(PluginCall call) {
         String data = call.getString("data", "[]");
+        bubbleEnabled = true;
+        getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putBoolean(KEY_ENABLED, true).apply();
         mainHandler.post(() -> {
             BubbleController.getInstance(getContext()).show(data);
+            FloatingBubbleService.start(getContext(), data);
             call.resolve();
         });
     }
@@ -91,6 +144,7 @@ public class FloatingBubblePlugin extends Plugin {
     @PluginMethod
     public void hide(PluginCall call) {
         mainHandler.post(() -> {
+            FloatingBubbleService.stop(getContext());
             BubbleController.getInstance(getContext()).hide();
             call.resolve();
         });

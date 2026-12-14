@@ -36,23 +36,8 @@ jobs:
           node scripts/patch-android.js
 
       - name: Build Debug APK
-        id: gradle_build
-        continue-on-error: true
         working-directory: apk/android
         run: |
-          chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
-
-      - name: Fallback rebuild without floating bubble
-        if: steps.gradle_build.outcome == 'failure'
-        working-directory: apk
-        run: |
-          echo "::warning::Gradle build with floating bubble failed; rebuilding without bubble (--no-bubble)."
-          rm -rf android
-          npx cap add android
-          npx cap sync android
-          node scripts/patch-android.js --no-bubble
-          cd android
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
 

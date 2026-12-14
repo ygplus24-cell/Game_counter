@@ -7,7 +7,7 @@
 }(typeof self !== 'undefined' ? self : (typeof globalThis !== 'undefined' ? globalThis : this), function () {
   'use strict';
 
-  var SETTINGS_LAYOUT = 5;
+  var SETTINGS_LAYOUT = 6;
 
   function round2(n) {
     var v = Math.round(Number(n) * 100) / 100;
@@ -98,23 +98,66 @@
       alertSound: { uri: '', title: '' },
       layout: SETTINGS_LAYOUT,
       erp: {
-        enabled: false,
+        enabled: true,
         auto: true,
-        projectId: '',
-        apiKey: '',
-        databaseId: '(default)',
+        projectId: 'gen-lang-client-0153646909',
+        apiKey: 'AIzaSyCxEIQmh5Ym5R3X3bt8ZRp0YlaNvO3cT94',
+        databaseId: 'ai-studio-pluszonefinancee-81b56110-6dcb-4d53-93e5-bd5cf918283',
         collection: 'erp_state',
         docId: 'main',
+        appId: '1:595590509037:web:f525e6b8a2337f3d1177e4',
+        authDomain: 'gen-lang-client-0153646909.firebaseapp.com',
+        storageBucket: 'gen-lang-client-0153646909.firebasestorage.app',
+        messagingSenderId: '595590509037',
+        configUrl: 'https://ais-pre-nqwcqmker5nm46aj573rhx-590474478740.europe-west1.run.app/api/firebase-config',
         walletId: '',
         wallets: [],
-        category: 'Daily Income',
-        branch: '',
+        category: 'Game Revenue',
+        branch: 'Main Branch',
         operator: '',
         since: 0,
         device: ''
       },
+      customers: [],
       stations: defaultStations()
     };
+  }
+
+  function defaultWallets() {
+    return [
+      { id: 'cash', name: 'Cash', type: 'CASH' },
+      { id: 'telebirr', name: 'Telebirr', type: 'MOBILE' },
+      { id: 'cbe', name: 'CBE', type: 'BANK' },
+      { id: 'ebirr', name: 'E-birr', type: 'MOBILE' }
+    ];
+  }
+
+  function availableWallets(settings) {
+    var erp = settings && settings.erp;
+    if (erp && erp.enabled && Array.isArray(erp.wallets) && erp.wallets.length > 0) {
+      return erp.wallets;
+    }
+    return defaultWallets();
+  }
+
+  function resolveWallet(settings, walletId) {
+    var list = availableWallets(settings);
+    if (walletId) {
+      for (var i = 0; i < list.length; i++) {
+        if (list[i].id === walletId) return list[i];
+      }
+      var defs = defaultWallets();
+      for (var j = 0; j < defs.length; j++) {
+        if (defs[j].id === walletId) return defs[j];
+      }
+    }
+    var erpId = settings && settings.erp && settings.erp.walletId;
+    if (erpId) {
+      for (var k = 0; k < list.length; k++) {
+        if (list[k].id === erpId) return list[k];
+      }
+    }
+    return list[0] || defaultWallets()[0];
   }
 
   function validActivity(a) {
@@ -308,10 +351,34 @@
       }
     }
 
+    if (Array.isArray(saved.customers)) {
+      out.customers = normalizeCustomers(saved.customers);
+    }
+
     // Migrations keyed on saved.layout
     if (savedLayout < 5) {
       if (typeof saved.floatingBubble !== 'boolean') out.floatingBubble = true;
       if (!out.alertSound) out.alertSound = { uri: '', title: '' };
+    }
+    if (savedLayout < 6) {
+      var defErp = defaultSettings().erp;
+      var savedProj = saved.erp && typeof saved.erp.projectId === 'string' ? saved.erp.projectId.trim() : '';
+      if (!savedProj) {
+        out.erp.enabled = true;
+        out.erp.auto = true;
+        out.erp.projectId = defErp.projectId;
+        out.erp.apiKey = defErp.apiKey;
+        out.erp.databaseId = defErp.databaseId;
+        out.erp.collection = defErp.collection;
+        out.erp.docId = defErp.docId;
+        out.erp.appId = defErp.appId;
+        out.erp.authDomain = defErp.authDomain;
+        out.erp.storageBucket = defErp.storageBucket;
+        out.erp.messagingSenderId = defErp.messagingSenderId;
+        out.erp.configUrl = defErp.configUrl;
+        if (!out.erp.category || out.erp.category === 'Daily Income') out.erp.category = defErp.category;
+        if (!out.erp.branch) out.erp.branch = defErp.branch;
+      }
     }
     out.layout = SETTINGS_LAYOUT;
     return out;
@@ -342,6 +409,16 @@
     if (typeof out.total !== 'number') out.total = 0;
     if (typeof out.deposit !== 'number') out.deposit = 0;
     if (typeof out.refund !== 'number') out.refund = 0;
+    if (typeof out.customerName === 'string') {
+      var cleanCust = out.customerName.trim();
+      if (cleanCust) out.customerName = cleanCust;
+      else delete out.customerName;
+    }
+    if (typeof out.customerPhone === 'string') {
+      var cleanPhone = out.customerPhone.trim();
+      if (cleanPhone) out.customerPhone = cleanPhone;
+      else delete out.customerPhone;
+    }
     if (out.status === 'active') {
       var itemKeys = Object.keys(out.items);
       for (var ik = 0; ik < itemKeys.length; ik++) {
@@ -587,6 +664,8 @@
 
     var blocks = started ? Math.max(1, Math.ceil(ms / intervalMs)) : 0;
     var overBlocks = 0;
+    var billedMin = 0;
+    var billByMinute = !!(item.billByMinute && !hasPrepaid);
     var timeAmount = 0;
 
     if (hasPrepaid) {
@@ -595,6 +674,11 @@
       var overMin = Math.max(0, elapsedMin - paidMin);
       overBlocks = overMin > 0.0001 ? Math.ceil(overMin / interval - 1e-9) : 0;
       timeAmount = round2(pTotal + overBlocks * item.timePrice);
+    } else if (billByMinute) {
+      if (started) {
+        billedMin = Math.max(1, Math.round(ms / 60000));
+        timeAmount = round2((billedMin / interval) * item.timePrice);
+      }
     } else {
       timeAmount = round2(blocks * item.timePrice);
     }
@@ -611,6 +695,8 @@
     return {
       games: games,
       blocks: blocks,
+      billedMin: billedMin,
+      billByMinute: billByMinute,
       ms: ms,
       gameAmount: gameAmount,
       timeAmount: timeAmount,
@@ -769,6 +855,9 @@
       t.since = now;
       t.done = false;
       t.acc = b * 60000;
+      if (opts && typeof opts === 'object' && opts.billByMinute !== undefined) {
+        item.billByMinute = !!opts.billByMinute;
+      }
       var ams = alertMs(item);
       if (ams > 0 && t.acc < ams) {
         item.alerted = false;
@@ -817,6 +906,9 @@
       t.running = false;
       t.since = null;
       t.done = true;
+      if (opts && typeof opts === 'object' && opts.billByMinute !== undefined) {
+        item.billByMinute = !!opts.billByMinute;
+      }
       session.log.push({
         t: now,
         a: 'timer',
@@ -824,12 +916,79 @@
         key: item.key,
         stationName: item.stationName,
         name: item.name,
-        ms: t.acc
+        ms: t.acc,
+        billByMinute: !!item.billByMinute
       });
     } else {
       throw new Error('Unknown timer action: ' + action);
     }
 
+    markPut(state, session);
+    return item;
+  }
+
+  function setBillByMinute(state, stationId, actId, on, now, itemKey) {
+    var r = resolveItem(state, stationId, actId, itemKey, now, true);
+    var item = r.item;
+    var session = r.session;
+    if (item.mode !== 'time') {
+      throw new Error('Switch ' + item.name + ' to timed billing first');
+    }
+    var next = !!on;
+    if (!!item.billByMinute === next) return item;
+    item.billByMinute = next;
+    session.log.push({
+      t: now,
+      a: 'bill-min',
+      key: item.key,
+      stationName: item.stationName,
+      name: item.name,
+      on: next
+    });
+    markPut(state, session);
+    return item;
+  }
+
+  function logTimeFinished(state, stationId, actId, minutes, now, opts) {
+    var parsed = Number(minutes);
+    if (typeof minutes === 'boolean' || minutes === '' || minutes === null || minutes === undefined || !Number.isFinite(parsed) || parsed <= 0 || parsed > 600) {
+      throw new RangeError('Played minutes must be between 1 and 600');
+    }
+    var m = Math.round(parsed);
+    if (m < 1 || m > 600) {
+      throw new RangeError('Played minutes must be between 1 and 600');
+    }
+    var itemKey = opts && typeof opts === 'object' ? (opts.itemKey || null) : null;
+    var r = resolveItem(state, stationId, actId, itemKey, now, true);
+    var item = r.item;
+    var session = r.session;
+    if (item.mode !== 'time') {
+      throw new Error('Switch ' + item.name + ' to timed billing first');
+    }
+    if (timerStatus(item) !== 'idle') {
+      throw new Error('Timer already started');
+    }
+    touchSessionStart(session, now);
+    item.timer = {
+      acc: m * 60000,
+      since: null,
+      running: false,
+      started: true,
+      done: true
+    };
+    if (opts && typeof opts === 'object' && opts.billByMinute !== undefined) {
+      item.billByMinute = !!opts.billByMinute;
+    }
+    session.log.push({
+      t: now,
+      a: 'timer',
+      action: 'log',
+      key: item.key,
+      stationName: item.stationName,
+      name: item.name,
+      minutes: m,
+      billByMinute: !!item.billByMinute
+    });
     markPut(state, session);
     return item;
   }
@@ -1433,7 +1592,7 @@
       if (!isItemUsed(src)) continue;
 
       var dst = target.items[src.key];
-      if (dst && dst.gamePrice === src.gamePrice && dst.timePrice === src.timePrice && dst.interval === src.interval) {
+      if (dst && dst.gamePrice === src.gamePrice && dst.timePrice === src.timePrice && dst.interval === src.interval && !!dst.billByMinute === !!src.billByMinute) {
         dst.count = (dst.count || 0) + (src.count || 0);
         dst.extras = (dst.extras || []).concat(clone(src.extras || []));
         dst.prepaid = (dst.prepaid || []).concat(clone(src.prepaid || []));
@@ -1506,7 +1665,302 @@
     return { joined: true, session: target };
   }
 
-  function finishSession(state, stationId, paid, now, walletId) {
+  function receivableBalance(s) {
+    if (!s || s.status !== 'completed' || s.paid) return 0;
+    var depApplied = Math.min(s.deposit || 0, s.total || 0);
+    return round2(Math.max(0, (s.total || 0) - depApplied));
+  }
+
+  function buildReceivables(sessions) {
+    var map = {};
+    var totalDue = 0;
+    var count = 0;
+    var list = Array.isArray(sessions) ? sessions : [];
+    for (var i = 0; i < list.length; i++) {
+      var s = list[i];
+      if (!s || s.status !== 'completed' || s.paid) continue;
+      var due = receivableBalance(s);
+      var total = round2(s.total || 0);
+      var paid = round2(Math.min(s.deposit || 0, total));
+      var name = (typeof s.customerName === 'string' && s.customerName.trim()) ? s.customerName.trim() : 'Unnamed';
+      var key = name.toLowerCase();
+      if (!map[key]) {
+        map[key] = {
+          key: key,
+          name: name,
+          phone: s.customerPhone || '',
+          count: 0,
+          total: 0,
+          paid: 0,
+          due: 0,
+          latestAt: 0,
+          sessionIds: []
+        };
+      }
+      var rec = map[key];
+      rec.count += 1;
+      rec.total = round2(rec.total + total);
+      rec.paid = round2(rec.paid + paid);
+      rec.due = round2(rec.due + due);
+      if (!rec.phone && s.customerPhone) rec.phone = s.customerPhone;
+      if ((s.finishedAt || 0) > rec.latestAt) rec.latestAt = s.finishedAt || 0;
+      rec.sessionIds.push(s.id);
+      totalDue = round2(totalDue + due);
+      count += 1;
+    }
+    var customers = Object.values(map).sort(function (a, b) {
+      if (b.due !== a.due) return b.due - a.due;
+      return (b.latestAt || 0) - (a.latestAt || 0);
+    });
+    return { totalDue: totalDue, count: count, customers: customers };
+  }
+
+  function normalizeCustomers(list) {
+    if (!Array.isArray(list)) return [];
+    var byKey = {};
+    for (var i = 0; i < list.length; i++) {
+      var item = list[i];
+      var name = '';
+      var phone = '';
+      var updatedAt = 0;
+      if (typeof item === 'string') {
+        name = item.trim();
+      } else if (item && typeof item === 'object') {
+        name = typeof item.name === 'string' ? item.name.trim() : '';
+        phone = typeof item.phone === 'string' ? item.phone.trim() : '';
+        updatedAt = (typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt) && item.updatedAt > 0) ? item.updatedAt : 0;
+      }
+      if (!name) continue;
+      var key = name.toLowerCase();
+      var prev = byKey[key];
+      if (!prev) {
+        byKey[key] = { name: name, phone: phone, updatedAt: updatedAt };
+      } else {
+        if (updatedAt >= prev.updatedAt) {
+          prev.name = name;
+          prev.updatedAt = updatedAt;
+          if (phone) prev.phone = phone;
+        } else if (!prev.phone && phone) {
+          prev.phone = phone;
+        }
+      }
+    }
+    return Object.keys(byKey).map(function (k) { return byKey[k]; }).sort(function (a, b) {
+      if ((b.updatedAt || 0) !== (a.updatedAt || 0)) return (b.updatedAt || 0) - (a.updatedAt || 0);
+      return a.name.localeCompare(b.name);
+    });
+  }
+
+  function rememberCustomer(settings, name, phone, now) {
+    if (!settings || typeof settings !== 'object') return false;
+    var cleanName = typeof name === 'string' ? name.trim() : '';
+    if (!cleanName) return false;
+    var cleanPhone = typeof phone === 'string' ? phone.trim() : '';
+    var ts = (typeof now === 'number' && Number.isFinite(now)) ? now : Date.now();
+    if (!Array.isArray(settings.customers)) settings.customers = [];
+    var key = cleanName.toLowerCase();
+    var existingIdx = -1;
+    for (var i = 0; i < settings.customers.length; i++) {
+      var c = settings.customers[i];
+      if (c && typeof c.name === 'string' && c.name.trim().toLowerCase() === key) {
+        existingIdx = i;
+        break;
+      }
+    }
+    if (existingIdx >= 0) {
+      var prev = settings.customers[existingIdx];
+      var mergedPhone = cleanPhone || (prev.phone || '');
+      var mergedName = (cleanName === key && prev.name && prev.name !== key) ? prev.name : cleanName;
+      var changed = prev.name !== mergedName || (prev.phone || '') !== mergedPhone || existingIdx !== 0;
+      settings.customers.splice(existingIdx, 1);
+      settings.customers.unshift({
+        name: mergedName,
+        phone: mergedPhone,
+        updatedAt: Math.max(prev.updatedAt || 0, ts)
+      });
+      return changed;
+    }
+    settings.customers.unshift({
+      name: cleanName,
+      phone: cleanPhone,
+      updatedAt: ts
+    });
+    return true;
+  }
+
+  function forgetCustomer(settings, nameOrKey) {
+    if (!settings || !Array.isArray(settings.customers)) return false;
+    var key = String(nameOrKey || '').trim().toLowerCase();
+    if (!key) return false;
+    var beforeLen = settings.customers.length;
+    settings.customers = settings.customers.filter(function (c) {
+      return !(c && typeof c.name === 'string' && c.name.trim().toLowerCase() === key);
+    });
+    return settings.customers.length !== beforeLen;
+  }
+
+  function syncSavedCustomers(settings, sessions, extraCustomers) {
+    if (!settings || typeof settings !== 'object') return false;
+    if (!Array.isArray(settings.customers)) settings.customers = [];
+    var changed = false;
+    var sessList = Array.isArray(sessions) ? sessions.slice().sort(function (a, b) {
+      return (a.finishedAt || 0) - (b.finishedAt || 0);
+    }) : [];
+    for (var i = 0; i < sessList.length; i++) {
+      var s = sessList[i];
+      if (!s || s.status !== 'completed' || !s.customerName) continue;
+      if (rememberCustomer(settings, s.customerName, s.customerPhone || '', s.finishedAt || s.startedAt || 0)) {
+        changed = true;
+      }
+    }
+    var extras = Array.isArray(extraCustomers) ? extraCustomers : [];
+    for (var j = 0; j < extras.length; j++) {
+      var ex = extras[j];
+      if (!ex) continue;
+      var exName = typeof ex === 'string' ? ex : ex.name;
+      var exPhone = typeof ex === 'object' ? (ex.phone || '') : '';
+      var exAt = typeof ex === 'object' && typeof ex.updatedAt === 'number' ? ex.updatedAt : 0;
+      if (rememberCustomer(settings, exName, exPhone, exAt)) {
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  function savedCustomers(settings, sessions, query) {
+    var openByLower = {};
+    var recSummary = buildReceivables(sessions);
+    for (var r = 0; r < recSummary.customers.length; r++) {
+      openByLower[recSummary.customers[r].key] = recSummary.customers[r].due;
+    }
+
+    var map = {};
+    var savedList = (settings && Array.isArray(settings.customers)) ? settings.customers : [];
+    for (var si = 0; si < savedList.length; si++) {
+      var sc = savedList[si];
+      if (!sc || typeof sc.name !== 'string' || !sc.name.trim()) continue;
+      var sName = sc.name.trim();
+      var sKey = sName.toLowerCase();
+      map[sKey] = {
+        key: sKey,
+        name: sName,
+        phone: typeof sc.phone === 'string' ? sc.phone.trim() : '',
+        openDue: openByLower[sKey] || 0,
+        lastAt: sc.updatedAt || 0,
+        saved: true
+      };
+    }
+
+    var sessList = Array.isArray(sessions) ? sessions : [];
+    for (var i = 0; i < sessList.length; i++) {
+      var s = sessList[i];
+      if (!s || s.status !== 'completed' || typeof s.customerName !== 'string' || !s.customerName.trim()) continue;
+      var name = s.customerName.trim();
+      var key = name.toLowerCase();
+      var ts = s.finishedAt || s.startedAt || 0;
+      var ph = typeof s.customerPhone === 'string' ? s.customerPhone.trim() : '';
+      if (!map[key]) {
+        map[key] = {
+          key: key,
+          name: name,
+          phone: ph,
+          openDue: openByLower[key] || 0,
+          lastAt: ts,
+          saved: false
+        };
+      } else {
+        if (ts > map[key].lastAt) {
+          map[key].lastAt = ts;
+          map[key].name = name;
+        }
+        if (!map[key].phone && ph) map[key].phone = ph;
+      }
+    }
+
+    var out = Object.keys(map).map(function (k) { return map[k]; });
+    var q = typeof query === 'string' ? query.trim().toLowerCase() : '';
+    if (q) {
+      out = out.filter(function (c) {
+        return c.key.indexOf(q) >= 0 || (c.phone && c.phone.toLowerCase().indexOf(q) >= 0);
+      });
+    }
+    out.sort(function (a, b) {
+      if (q) {
+        var aStarts = a.key.indexOf(q) === 0 ? 1 : 0;
+        var bStarts = b.key.indexOf(q) === 0 ? 1 : 0;
+        if (bStarts !== aStarts) return bStarts - aStarts;
+      }
+      if ((b.lastAt || 0) !== (a.lastAt || 0)) return (b.lastAt || 0) - (a.lastAt || 0);
+      if (b.openDue !== a.openDue) return b.openDue - a.openDue;
+      return a.name.localeCompare(b.name);
+    });
+    return out;
+  }
+
+  function recentCustomers(sessions, limit, settings) {
+    var maxItems = (limit === 0 || limit === null) ? Infinity : (limit || 6);
+    var openByLower = {};
+    var phoneByLower = {};
+    var recSummary = buildReceivables(sessions);
+    for (var r = 0; r < recSummary.customers.length; r++) {
+      openByLower[recSummary.customers[r].key] = recSummary.customers[r].due;
+      if (recSummary.customers[r].phone) phoneByLower[recSummary.customers[r].key] = recSummary.customers[r].phone;
+    }
+    var savedList = (settings && Array.isArray(settings.customers)) ? settings.customers : [];
+    for (var sl = 0; sl < savedList.length; sl++) {
+      var sc = savedList[sl];
+      if (sc && typeof sc.name === 'string' && sc.name.trim()) {
+        var sk = sc.name.trim().toLowerCase();
+        if (sc.phone && !phoneByLower[sk]) phoneByLower[sk] = sc.phone.trim();
+      }
+    }
+    var list = (Array.isArray(sessions) ? sessions : []).filter(function (s) {
+      return s && s.status === 'completed' && typeof s.customerName === 'string' && s.customerName.trim();
+    }).slice().sort(function (a, b) {
+      return (b.finishedAt || 0) - (a.finishedAt || 0);
+    });
+    var seen = {};
+    var out = [];
+    for (var i = 0; i < list.length; i++) {
+      var name = list[i].customerName.trim();
+      var lower = name.toLowerCase();
+      var ph = list[i].customerPhone || '';
+      if (ph && !phoneByLower[lower]) phoneByLower[lower] = ph;
+      if (!seen[lower] && out.length < maxItems) {
+        var entry = {
+          name: name,
+          phone: ph || phoneByLower[lower] || '',
+          openDue: openByLower[lower] || 0
+        };
+        seen[lower] = entry;
+        out.push(entry);
+      } else if (seen[lower] && !seen[lower].phone && ph) {
+        seen[lower].phone = ph;
+      }
+    }
+    for (var j = 0; j < savedList.length && out.length < maxItems; j++) {
+      var sc2 = savedList[j];
+      if (!sc2 || typeof sc2.name !== 'string' || !sc2.name.trim()) continue;
+      var sName = sc2.name.trim();
+      var sLower = sName.toLowerCase();
+      if (!seen[sLower]) {
+        var sEntry = {
+          name: sName,
+          phone: (sc2.phone || phoneByLower[sLower] || ''),
+          openDue: openByLower[sLower] || 0
+        };
+        seen[sLower] = sEntry;
+        out.push(sEntry);
+      }
+    }
+    return out;
+  }
+
+  function recentCustomerNames(sessions, limit, settings) {
+    return recentCustomers(sessions, limit, settings).map(function (c) { return c.name; });
+  }
+
+  function finishSession(state, stationId, paid, now, walletId, walletName, customerName, customerPhone) {
     var session = activeSessionFor(state, stationId);
     if (!session) throw new Error('No active session on station');
 
@@ -1540,6 +1994,15 @@
     var deposit = depositTotal(session);
     var refund = round2(Math.max(0, deposit - total));
     var isPaid = deposit >= total ? true : !!paid;
+    var cleanCustomer = typeof customerName === 'string' ? customerName.trim() : '';
+    var cleanPhone = typeof customerPhone === 'string' ? customerPhone.trim() : '';
+    if (!isPaid && !cleanCustomer) {
+      throw new Error('Customer name is required for unpaid sessions');
+    }
+
+    var resolvedWallet = isPaid ? resolveWallet(state.settings, walletId) : null;
+    var finalWalletId = isPaid ? (walletId || (state.settings && state.settings.erp && state.settings.erp.walletId) || (resolvedWallet ? resolvedWallet.id : '')) : '';
+    var finalWalletName = isPaid ? (walletName || (resolvedWallet ? resolvedWallet.name : '')) : '';
 
     session.status = 'completed';
     session.finishedAt = now;
@@ -1548,15 +2011,30 @@
     session.refund = refund;
     session.paid = isPaid;
     session.paidAt = isPaid ? now : null;
-    if (walletId) session.walletId = walletId;
-    session.log.push({
+    if (cleanCustomer) session.customerName = cleanCustomer;
+    else delete session.customerName;
+    if (cleanPhone) session.customerPhone = cleanPhone;
+    else delete session.customerPhone;
+    if (cleanCustomer) {
+      rememberCustomer(state.settings, cleanCustomer, cleanPhone, now);
+    }
+    if (finalWalletId) session.walletId = finalWalletId;
+    else delete session.walletId;
+    if (finalWalletName) session.walletName = finalWalletName;
+    else delete session.walletName;
+    var endLog = {
       t: now,
       a: 'end',
       total: total,
       deposit: deposit,
       refund: refund,
-      paid: isPaid
-    });
+      paid: isPaid,
+      walletId: finalWalletId,
+      walletName: finalWalletName
+    };
+    if (cleanCustomer) endLog.customerName = cleanCustomer;
+    if (cleanPhone) endLog.customerPhone = cleanPhone;
+    session.log.push(endLog);
     markPut(state, session);
 
     if (state.settings.autoStart) {
@@ -1565,28 +2043,165 @@
     return { discarded: false, session: session, refund: refund };
   }
 
-  function setPaid(state, sessionId, paid, now) {
+  function setPaid(state, sessionId, paid, now, walletId, customerName, customerPhone) {
     var session = findSession(state, sessionId);
     if (!session || session.status !== 'completed') {
       throw new Error('Only completed sessions can be updated');
     }
     var next = !!paid;
-    if (!!session.paid === next) return session;
+    var prevCust = typeof session.customerName === 'string' ? session.customerName.trim() : '';
+    var nextCust = customerName !== undefined ? String(customerName || '').trim() : prevCust;
+    var prevPhone = typeof session.customerPhone === 'string' ? session.customerPhone.trim() : '';
+    var nextPhone = customerPhone !== undefined ? String(customerPhone || '').trim() : prevPhone;
+    if (!next && !nextCust) {
+      throw new Error('Customer name is required for unpaid sessions');
+    }
 
-    var before = { total: session.total, deposit: session.deposit, refund: session.refund, paid: !!session.paid };
+    var resolvedW = next ? resolveWallet(state.settings, walletId || session.walletId) : null;
+    var nextWId = next ? (walletId || session.walletId || (resolvedW ? resolvedW.id : '')) : '';
+    var nextWName = next && resolvedW ? resolvedW.name : '';
+    if (!!session.paid === next && (!next || (session.walletId || '') === nextWId) && nextCust === prevCust && nextPhone === prevPhone) return session;
+
+    var before = {
+      total: session.total,
+      deposit: session.deposit,
+      refund: session.refund,
+      paid: !!session.paid,
+      walletName: session.walletName || '',
+      customerName: prevCust,
+      customerPhone: prevPhone
+    };
+    var changes = [];
+    if (!!session.paid !== next) {
+      changes.push({ field: 'paid', from: before.paid, to: next });
+    }
+    if (next && nextWName && nextWName !== before.walletName) {
+      changes.push({ field: 'wallet', from: before.walletName || 'None', to: nextWName });
+    }
+    if (nextCust !== prevCust) {
+      changes.push({ field: 'customer', from: prevCust || 'None', to: nextCust || 'None' });
+    }
+    if (nextPhone !== prevPhone) {
+      changes.push({ field: 'phone', from: prevPhone || 'None', to: nextPhone || 'None' });
+    }
+
     session.paid = next;
     session.paidAt = next ? now : null;
-    var after = { total: session.total, deposit: session.deposit, refund: session.refund, paid: !!session.paid };
+    if (nextCust) session.customerName = nextCust;
+    else delete session.customerName;
+    if (nextPhone) session.customerPhone = nextPhone;
+    else delete session.customerPhone;
+    if (nextCust) {
+      rememberCustomer(state.settings, nextCust, nextPhone, now);
+    }
+    if (next && nextWId) {
+      session.walletId = nextWId;
+      session.walletName = nextWName;
+    } else if (!next) {
+      delete session.walletId;
+      delete session.walletName;
+    }
+    var after = {
+      total: session.total,
+      deposit: session.deposit,
+      refund: session.refund,
+      paid: !!session.paid,
+      walletName: session.walletName || '',
+      customerName: session.customerName || '',
+      customerPhone: session.customerPhone || ''
+    };
 
     session.audit.push({
       t: now,
-      reason: next ? 'Marked as paid' : 'Marked as unpaid',
+      reason: next ? ('Marked as paid' + (nextWName ? (' (' + nextWName + ')') : '')) : ('Marked as unpaid' + (nextCust ? (' (' + nextCust + ')') : '')),
       before: before,
       after: after,
-      changes: [{ field: 'paid', from: before.paid, to: after.paid }]
+      changes: changes
     });
     markPut(state, session);
     return session;
+  }
+
+  function payReceivable(state, sessionId, amount, now, walletId) {
+    var session = findSession(state, sessionId);
+    if (!session || session.status !== 'completed') {
+      throw new Error('Only completed sessions can be updated');
+    }
+    if (session.paid) {
+      throw new Error('Receivable is already settled');
+    }
+    var amt = round2(Number(amount));
+    if (amount === '' || amount === null || amount === undefined || typeof amount === 'boolean' || !Number.isFinite(amt) || amt <= 0) {
+      throw new RangeError('Enter a positive payment amount');
+    }
+    var rem = receivableBalance(session);
+    if (amt > rem + 0.001) {
+      throw new RangeError('Amount exceeds remaining balance (' + rem + ')');
+    }
+    var payAmt = Math.min(amt, rem);
+    var w = resolveWallet(state.settings, walletId || session.walletId);
+    var wId = w ? w.id : '';
+    var wName = w ? w.name : '';
+
+    var before = {
+      total: session.total,
+      deposit: session.deposit,
+      refund: session.refund,
+      paid: !!session.paid
+    };
+
+    session.deposits.push({
+      t: now,
+      amount: payAmt,
+      receivable: true,
+      walletId: wId,
+      walletName: wName
+    });
+    session.deposit = depositTotal(session);
+    var newRem = round2(Math.max(0, (session.total || 0) - Math.min(session.deposit || 0, session.total || 0)));
+    var changes = [
+      { field: 'deposit', from: before.deposit, to: session.deposit }
+    ];
+    if (wName) {
+      changes.push({ field: 'payment', from: 0, to: payAmt + ' (' + wName + ')' });
+    }
+    if (newRem <= 0) {
+      session.paid = true;
+      session.paidAt = now;
+      if (wId) session.walletId = wId;
+      if (wName) session.walletName = wName;
+      changes.push({ field: 'paid', from: false, to: true });
+    }
+    session.log.push({
+      t: now,
+      a: 'receivable-pay',
+      amount: payAmt,
+      walletId: wId,
+      walletName: wName,
+      remaining: newRem
+    });
+    var after = {
+      total: session.total,
+      deposit: session.deposit,
+      refund: session.refund,
+      paid: !!session.paid
+    };
+    session.audit.push({
+      t: now,
+      reason: newRem <= 0
+        ? ('Receivable settled' + (wName ? (' (' + wName + ')') : ''))
+        : ('Receivable partial payment ' + payAmt + (wName ? (' (' + wName + ')') : '')),
+      before: before,
+      after: after,
+      changes: changes
+    });
+    markPut(state, session);
+    return {
+      session: session,
+      paidAmount: payAmt,
+      remaining: newRem,
+      settled: !!session.paid
+    };
   }
 
   function correctSession(state, sessionId, changes, reason, now) {
@@ -1600,6 +2215,14 @@
     }
     if (!changes || typeof changes !== 'object') {
       throw new Error('Nothing was changed');
+    }
+
+    var targetPaid = changes.paid !== undefined ? !!changes.paid : !!session.paid;
+    var targetCustomer = changes.customerName !== undefined
+      ? String(changes.customerName || '').trim()
+      : String(session.customerName || '').trim();
+    if (!targetPaid && !targetCustomer) {
+      throw new Error('Customer name is required for unpaid sessions');
     }
 
     var before = {
@@ -1674,6 +2297,14 @@
           }
         }
 
+        if (ch.billByMinute !== undefined) {
+          var bm = !!ch.billByMinute;
+          if (bm !== !!it.billByMinute) {
+            diffs.push({ field: it.stationName + ' · ' + it.name + ' billing', from: it.billByMinute ? 'exact min' : 'block', to: bm ? 'exact min' : 'block' });
+            it.billByMinute = bm;
+          }
+        }
+
         if (ch.extra !== undefined) {
           var ex = round2(Number(ch.extra));
           if (!Number.isFinite(Number(ch.extra)) || ex < 0) {
@@ -1709,6 +2340,41 @@
         diffs.push({ field: 'paid', from: !!session.paid, to: np });
         session.paid = np;
         session.paidAt = np ? (session.paidAt || now) : null;
+        if (!np) {
+          delete session.walletId;
+          delete session.walletName;
+        }
+      }
+    }
+
+    if (changes.customerName !== undefined) {
+      var nextCustCorr = String(changes.customerName || '').trim();
+      var prevCustCorr = session.customerName || '';
+      if (nextCustCorr !== prevCustCorr) {
+        diffs.push({ field: 'customer', from: prevCustCorr || 'None', to: nextCustCorr || 'None' });
+        if (nextCustCorr) session.customerName = nextCustCorr;
+        else delete session.customerName;
+      }
+    }
+
+    if (changes.customerPhone !== undefined) {
+      var nextPhoneCorr = String(changes.customerPhone || '').trim();
+      var prevPhoneCorr = session.customerPhone || '';
+      if (nextPhoneCorr !== prevPhoneCorr) {
+        diffs.push({ field: 'phone', from: prevPhoneCorr || 'None', to: nextPhoneCorr || 'None' });
+        if (nextPhoneCorr) session.customerPhone = nextPhoneCorr;
+        else delete session.customerPhone;
+      }
+    }
+
+    if (changes.walletId !== undefined && session.paid) {
+      var nextW = resolveWallet(state.settings, changes.walletId);
+      var prevWId = session.walletId || '';
+      var prevWName = session.walletName || '';
+      if (nextW && nextW.id !== prevWId) {
+        diffs.push({ field: 'wallet', from: prevWName || prevWId || 'None', to: nextW.name });
+        session.walletId = nextW.id;
+        session.walletName = nextW.name;
       }
     }
 
@@ -1733,6 +2399,9 @@
       after: after,
       changes: diffs
     });
+    if (session.customerName) {
+      rememberCustomer(state.settings, session.customerName, session.customerPhone || '', now);
+    }
     markPut(state, session);
     return session;
   }
@@ -1783,11 +2452,13 @@
       case '+': return prefix + ' +1 \u2192 ' + e.count;
       case '-': return prefix + ' \u22121 \u2192 ' + e.count;
       case 'mode': return prefix + ' switched to ' + (e.mode === 'time' ? 'timed billing' : 'per-game billing');
+      case 'bill-min': return prefix + (e.on ? ' switched to exact-minute billing' : ' switched to block billing');
       case 'timer':
         if (e.action === 'start') return prefix + ' timer started' + (e.backMin ? ' (' + e.backMin + ' min ago)' : '');
         if (e.action === 'pause') return prefix + ' paused' + (e.reason ? ' (' + e.reason + ')' : '');
         if (e.action === 'resume') return prefix + ' resumed';
-        if (e.action === 'finish') return prefix + ' timer finished';
+        if (e.action === 'finish') return prefix + ' timer finished' + (e.billByMinute ? ' (exact min)' : '');
+        if (e.action === 'log') return prefix + ' logged ' + e.minutes + ' min' + (e.billByMinute ? ' (exact min)' : '');
         if (e.action === 'adjust') return prefix + ' time adjusted ' + (e.deltaMin > 0 ? '+' : '') + e.deltaMin + ' min';
         return prefix + ' timer updated';
       case 'extra': return prefix + ' +' + e.amount + ' extra birr';
@@ -1809,7 +2480,8 @@
       case 'remove': return 'Removed ' + prefix;
       case 'move': return 'Moved ' + e.fromName + ' \u2192 ' + e.toName;
       case 'merge': return 'Joined ' + e.fromName + ' into ' + e.toName;
-      case 'end': return 'Session finished (' + (e.paid ? 'Paid' : 'Not paid yet') + ', total ' + e.total + ')';
+      case 'receivable-pay': return 'Receivable payment ' + e.amount + (e.walletName ? (' (' + e.walletName + ')') : '') + (e.remaining > 0 ? (' \u00b7 left ' + e.remaining) : ' \u00b7 settled');
+      case 'end': return 'Session finished (' + (e.paid ? ('Paid' + (e.walletName ? (' \u00b7 ' + e.walletName) : '')) : ('Receivable' + (e.customerName ? (' \u00b7 ' + e.customerName) : ''))) + ', total ' + e.total + ')';
       default: return String(e.a || 'Change');
     }
   }
@@ -1863,7 +2535,7 @@
     return reportRange('day', refStr, null, null, now);
   }
 
-  function buildReport(sessions, startMs, endMs) {
+  function buildReport(sessions, startMs, endMs, settings) {
     var collected = 0;
     var unpaid = 0;
     var depositsOnUnpaid = 0;
@@ -1880,6 +2552,8 @@
 
     var stationMap = {};
     var gameMap = {};
+    var walletMap = {};
+    var customerMap = {};
 
     for (var i = 0; i < sessions.length; i++) {
       var s = sessions[i];
@@ -1890,11 +2564,25 @@
       if (s.paid) {
         paidCount++;
         collected = round2(collected + (s.total || 0));
+        if ((s.total || 0) > 0) {
+          var wKey = s.walletId || 'unspecified';
+          var wResolved = (settings && s.walletId) ? resolveWallet(settings, s.walletId) : null;
+          var wName = s.walletName || (wResolved ? wResolved.name : (s.walletId || 'Cash'));
+          if (!walletMap[wKey]) walletMap[wKey] = { id: wKey, name: wName, amount: 0 };
+          walletMap[wKey].amount = round2(walletMap[wKey].amount + (s.total || 0));
+        }
       } else {
         unpaidCount++;
         var depApplied = Math.min(s.deposit || 0, s.total || 0);
-        unpaid = round2(unpaid + Math.max(0, (s.total || 0) - depApplied));
+        var remDue = round2(Math.max(0, (s.total || 0) - depApplied));
+        unpaid = round2(unpaid + remDue);
         depositsOnUnpaid = round2(depositsOnUnpaid + (s.deposit || 0));
+        if (remDue > 0) {
+          var cName = (typeof s.customerName === 'string' && s.customerName.trim()) ? s.customerName.trim() : 'Unnamed';
+          var cKey = cName.toLowerCase();
+          if (!customerMap[cKey]) customerMap[cKey] = { id: cKey, name: cName, amount: 0 };
+          customerMap[cKey].amount = round2(customerMap[cKey].amount + remDue);
+        }
       }
 
       var keys = Object.keys(s.items || {});
@@ -1931,6 +2619,8 @@
 
     var byStation = Object.values(stationMap).sort(function (a, b) { return b.amount - a.amount; });
     var byGame = Object.values(gameMap).sort(function (a, b) { return b.amount - a.amount; });
+    var byWallet = Object.values(walletMap).sort(function (a, b) { return b.amount - a.amount; });
+    var byCustomer = Object.values(customerMap).sort(function (a, b) { return b.amount - a.amount; });
 
     return {
       collected: collected,
@@ -1941,7 +2631,9 @@
       unpaidCount: unpaidCount,
       games: games,
       byStation: byStation,
-      byGame: byGame
+      byGame: byGame,
+      byWallet: byWallet,
+      byCustomer: byCustomer
     };
   }
 
@@ -1961,6 +2653,26 @@
   function erpEligible(s, cfg) {
     var since = cfg && typeof cfg.since === 'number' ? cfg.since : 0;
     return !!(s && s.status === 'completed' && (s.total || 0) > 0 && (s.finishedAt || 0) >= since);
+  }
+
+  function erpReceivableSig(s) {
+    if (!s || s.status !== 'completed' || (s.total || 0) <= 0) return '';
+    var hadRec = !!(s.erp && s.erp.recSig);
+    if (s.paid && !hadRec) return '';
+    var total = round2(s.total || 0);
+    var paidAmt = s.paid ? total : round2(Math.min(s.deposit || 0, total));
+    var stStr = s.paid ? 'PAID' : (paidAmt > 0 ? 'PARTIAL' : 'UNPAID');
+    return [stStr, total, paidAmt, s.customerName || '', s.customerPhone || '', s.walletId || ''].join('|');
+  }
+
+  function erpPendingReceivables(sessions, cfg) {
+    return sessions
+      .filter(function (s) {
+        if (!erpEligible(s, cfg)) return false;
+        var sig = erpReceivableSig(s);
+        return !!(sig && (!s.erp || s.erp.recSig !== sig));
+      })
+      .sort(function (a, b) { return (a.finishedAt || 0) - (b.finishedAt || 0); });
   }
 
   function erpPending(sessions, cfg) {
@@ -2079,6 +2791,9 @@
     formatDateInput: formatDateInput,
     defaultStations: defaultStations,
     defaultSettings: defaultSettings,
+    defaultWallets: defaultWallets,
+    availableWallets: availableWallets,
+    resolveWallet: resolveWallet,
     validActivity: validActivity,
     validStation: validStation,
     mergeSettings: mergeSettings,
@@ -2112,6 +2827,8 @@
     adjustCount: adjustCount,
     setMode: setMode,
     timerAction: timerAction,
+    setBillByMinute: setBillByMinute,
+    logTimeFinished: logTimeFinished,
     adjustTime: adjustTime,
     setLimit: setLimit,
     addExtra: addExtra,
@@ -2131,8 +2848,17 @@
     playerTotals: playerTotals,
     removeItem: removeItem,
     moveSession: moveSession,
+    receivableBalance: receivableBalance,
+    buildReceivables: buildReceivables,
+    rememberCustomer: rememberCustomer,
+    forgetCustomer: forgetCustomer,
+    syncSavedCustomers: syncSavedCustomers,
+    savedCustomers: savedCustomers,
+    recentCustomers: recentCustomers,
+    recentCustomerNames: recentCustomerNames,
     finishSession: finishSession,
     setPaid: setPaid,
+    payReceivable: payReceivable,
     correctSession: correctSession,
     dueAlerts: dueAlerts,
     alarmItems: alarmItems,
@@ -2144,6 +2870,8 @@
     erpSent: erpSent,
     erpDelta: erpDelta,
     erpEligible: erpEligible,
+    erpReceivableSig: erpReceivableSig,
+    erpPendingReceivables: erpPendingReceivables,
     erpPending: erpPending,
     erpIssues: erpIssues,
     exportBackup: exportBackup,

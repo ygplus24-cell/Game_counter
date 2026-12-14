@@ -24,7 +24,11 @@ const perms = [
   'android.permission.POST_NOTIFICATIONS'
 ];
 if (!noBubble) {
-  perms.push('android.permission.SYSTEM_ALERT_WINDOW');
+  perms.push(
+    'android.permission.SYSTEM_ALERT_WINDOW',
+    'android.permission.FOREGROUND_SERVICE',
+    'android.permission.FOREGROUND_SERVICE_SPECIAL_USE'
+  );
 }
 
 for (const perm of perms) {
@@ -34,6 +38,19 @@ for (const perm of perms) {
       `    <uses-permission android:name="${perm}" />\n    <application`
     );
   }
+}
+
+if (!noBubble && !manifest.includes('FloatingBubbleService')) {
+  manifest = manifest.replace(
+    '</application>',
+    `        <service\n            android:name=".FloatingBubbleService"\n            android:enabled="true"\n            android:exported="false"\n            android:foregroundServiceType="specialUse">\n            <property\n                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"\n                android:value="Floating game counter overlay over other apps" />\n        </service>\n    </application>`
+  );
+}
+if (!manifest.includes('android:launchMode=')) {
+  manifest = manifest.replace(
+    '<activity',
+    '<activity\n            android:launchMode="singleTask"'
+  );
 }
 fs.writeFileSync(manifestPath, manifest, 'utf8');
 
@@ -50,6 +67,7 @@ fs.copyFileSync(path.join(nativeDir, 'RingtonePlugin.java'), path.join(javaPkgDi
 
 if (!noBubble) {
   fs.copyFileSync(path.join(nativeDir, 'BubbleController.java'), path.join(javaPkgDir, 'BubbleController.java'));
+  fs.copyFileSync(path.join(nativeDir, 'FloatingBubbleService.java'), path.join(javaPkgDir, 'FloatingBubbleService.java'));
   fs.copyFileSync(path.join(nativeDir, 'FloatingBubblePlugin.java'), path.join(javaPkgDir, 'FloatingBubblePlugin.java'));
 }
 

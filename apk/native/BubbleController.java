@@ -11,6 +11,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
 import android.text.InputType;
+import android.util.DisplayMetrics;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
@@ -21,6 +22,10 @@ import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -32,17 +37,31 @@ public class BubbleController {
 
     private View fabView;
     private View panelView;
+    private ScrollView panelScrollView;
     private WindowManager.LayoutParams fabParams;
     private boolean shown = false;
     private boolean panelOpen = false;
     private JSONArray stations = new JSONArray();
+    private String lastJson = "[]";
     private long snapshotAt = System.currentTimeMillis();
+    private final List<ClockBinding> clockBindings = new ArrayList<>();
+    private final Map<String, String> draftInputs = new HashMap<>();
+
+    private static class ClockBinding {
+        TextView clockView;
+        TextView leftView;
+        Button decBtn;
+        long baseElapsedMs;
+        long baseLeftMs;
+        boolean running;
+        boolean alarm;
+    }
 
     private final Runnable tickRunnable = new Runnable() {
         @Override
         public void run() {
             if (panelOpen && panelView != null) {
-                rebuildPanelContent();
+                updateClockLabels();
                 handler.postDelayed(this, 1000);
             }
         }
@@ -75,6 +94,19 @@ public class BubbleController {
         return WindowManager.LayoutParams.TYPE_PHONE;
     }
 
+    private int clampX(int x) {
+        DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
+        int maxX = Math.max(0, dm.widthPixels - dp(64));
+        return Math.max(0, Math.min(maxX, x));
+    }
+
+    private int clampY(int y) {
+        DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
+        int minY = dp(24);
+        int maxY = Math.max(minY, dm.heightPixels - dp(88));
+        return Math.max(minY, Math.min(maxY, y));
+    }
+
     public void show(String dataJson) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(ctx)) return;
         parseData(dataJson);
@@ -85,8 +117,8 @@ public class BubbleController {
         }
 
         SharedPreferences sp = ctx.getSharedPreferences("pz_bubble_pos", Context.MODE_PRIVATE);
-        int x = sp.getInt("x", dp(8));
-        int y = sp.getInt("y", dp(180));
+        int x = clampX(sp.getInt("x", dp(8)));
+        int y = clampY(sp.getInt("y", dp(180)));
 
         fabParams = new WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
@@ -102,6 +134,18 @@ public class BubbleController {
         fabView = buildFabView();
         wm.addView(fabView, fabParams);
         shown = true;
+    }
+
+    public void showLast() {
+        show(lastJson);
+    }
+
+    public void setSnapshot(String dataJson) {
+        parseData(dataJson);
+        if (shown) {
+            refreshFab();
+            if (panelOpen) rebuildPanelContent();
+        }
     }
 
     public void update(String dataJson) {
@@ -122,8 +166,11 @@ public class BubbleController {
 
     private void parseData(String json) {
         try {
-            stations = new JSONArray(json);
-            snapshotAt = System.currentTimeMillis();
+            if (json != null) {
+                stations = new JSONArray(json);
+                lastJson = json;
+                snapshotAt = System.currentTimeMillis();
+            }
         } catch (Exception ignored) {}
     }
 
@@ -166,7 +213,7 @@ public class BubbleController {
 
             @Override
             public boolean onTouch(View v, MotionEvent e) {
-                switch (e.getAction()) {
+                switch (e.getActionMasked()) {
                     case MotionEvent.ACTION_DOWN:
                         startX = fabParams.x;
                         startY = fabParams.y;
@@ -178,12 +225,13 @@ public class BubbleController {
                         int dx = Math.round(e.getRawX() - touchX);
                         int dy = Math.round(e.getRawY() - touchY);
                         if (Math.hypot(dx, dy) > dp(10)) moved = true;
-                        fabParams.x = Math.max(0, startX + dx);
-                        fabParams.y = Math.max(dp(24), startY + dy);
+                        fabParams.x = clampX(startX + dx);
+                        fabParams.y = clampY(startY + dy);
                         wm.updateViewLayout(fabView, fabParams);
                         return true;
                     case MotionEvent.ACTION_UP:
-                        if (!moved) {
+                    case MotionEvent.ACTION_CANCEL:
+                        if (!moved && e.getActionMasked() == MotionEvent.ACTION_UP) {
                             togglePanel();
                         } else {
                             ctx.getSharedPreferences("pz_bubble_pos", Context.MODE_PRIVATE)
@@ -231,11 +279,18 @@ public class BubbleController {
                 dp(340),
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 overlayType(),
-                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
                 PixelFormat.TRANSLUCENT
         );
         lp.gravity = Gravity.CENTER;
         panelView = buildPanelContainer();
+        panelView.setOnTouchListener((v, event) -> {
+            if (event.getAction() == MotionEvent.ACTION_OUTSIDE) {
+                closePanel();
+                return true;
+            }
+            return false;
+        });
         rebuildPanelContent();
         wm.addView(panelView, lp);
         handler.postDelayed(tickRunnable, 1000);
@@ -244,10 +299,12 @@ public class BubbleController {
     private void closePanel() {
         panelOpen = false;
         handler.removeCallbacks(tickRunnable);
+        clockBindings.clear();
         if (panelView != null) {
             try { wm.removeView(panelView); } catch (Exception ignored) {}
             panelView = null;
         }
+        panelScrollView = null;
     }
 
     private View buildPanelContainer() {
@@ -262,21 +319,48 @@ public class BubbleController {
         return box;
     }
 
+    private void updateClockLabels() {
+        long nowDelta = Math.max(0, System.currentTimeMillis() - snapshotAt);
+        for (ClockBinding cb : clockBindings) {
+            long elapsed = cb.baseElapsedMs + (cb.running ? nowDelta : 0);
+            long sec = elapsed / 1000;
+            if (cb.clockView != null) {
+                cb.clockView.setText(String.format(" %02d:%02d ", sec / 60, sec % 60));
+            }
+            if (cb.decBtn != null) {
+                cb.decBtn.setEnabled(elapsed >= 60000);
+            }
+            if (cb.leftView != null && cb.baseLeftMs >= 0) {
+                long rem = Math.max(0, cb.baseLeftMs - (cb.running ? nowDelta : 0)) / 1000;
+                cb.leftView.setText(String.format(" left %02d:%02d ", rem / 60, rem % 60));
+            }
+        }
+    }
+
     private void rebuildPanelContent() {
         if (!(panelView instanceof LinearLayout)) return;
+        int prevScrollY = panelScrollView != null ? panelScrollView.getScrollY() : 0;
         LinearLayout root = (LinearLayout) panelView;
         root.removeAllViews();
+        clockBindings.clear();
 
         LinearLayout header = new LinearLayout(ctx);
         header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = new TextView(ctx);
         title.setText("Quick Add");
-        title.setTextSize(14);
+        title.setTextSize(15);
         title.setTextColor(Color.parseColor("#1F7A44"));
         header.addView(title, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        Button topClose = new Button(ctx);
+        topClose.setText("\u00d7");
+        topClose.setTextSize(16);
+        topClose.setOnClickListener(v -> closePanel());
+        header.addView(topClose);
         root.addView(header);
 
         ScrollView sv = new ScrollView(ctx);
+        panelScrollView = sv;
         LinearLayout list = new LinearLayout(ctx);
         list.setOrientation(LinearLayout.VERTICAL);
         long nowDelta = Math.max(0, System.currentTimeMillis() - snapshotAt);
@@ -301,6 +385,7 @@ public class BubbleController {
 
             LinearLayout top = new LinearLayout(ctx);
             top.setOrientation(LinearLayout.HORIZONTAL);
+            top.setGravity(Gravity.CENTER_VERTICAL);
             TextView stName = new TextView(ctx);
             stName.setText(st.optString("name"));
             stName.setTextColor(Color.parseColor("#22302A"));
@@ -348,7 +433,9 @@ public class BubbleController {
                 ctrl.addView(inc);
             } else {
                 String tStatus = st.optString("timerStatus", "idle");
-                long elapsed = st.optLong("elapsedMs", 0) + ("running".equals(tStatus) ? nowDelta : 0);
+                boolean isRunning = "running".equals(tStatus);
+                long baseElapsed = st.optLong("elapsedMs", 0);
+                long elapsed = baseElapsed + (isRunning ? nowDelta : 0);
                 long sec = elapsed / 1000;
 
                 Button tDec = new Button(ctx);
@@ -360,7 +447,7 @@ public class BubbleController {
                 TextView clk = new TextView(ctx);
                 clk.setText(String.format(" %02d:%02d ", sec / 60, sec % 60));
                 clk.setTextSize(16);
-                clk.setTextColor(Color.parseColor(alarm ? "#D9433B" : ("running".equals(tStatus) ? "#2E9E5B" : ("paused".equals(tStatus) ? "#2F7FD8" : "#22302A"))));
+                clk.setTextColor(Color.parseColor(alarm ? "#D9433B" : (isRunning ? "#2E9E5B" : ("paused".equals(tStatus) ? "#2F7FD8" : "#22302A"))));
                 ctrl.addView(clk);
 
                 Button tInc = new Button(ctx);
@@ -368,18 +455,37 @@ public class BubbleController {
                 tInc.setOnClickListener(v -> FloatingBubblePlugin.dispatchAction(ctx, "adjust", stId, actId, 1));
                 ctrl.addView(tInc);
 
-                long pLeft = st.optLong("paidLeftMs", -1);
-                if (pLeft >= 0) {
-                    long rem = Math.max(0, pLeft - ("running".equals(tStatus) ? nowDelta : 0)) / 1000;
-                    TextView pl = new TextView(ctx);
+                TextView pl = null;
+                long baseLeft = st.optLong("paidLeftMs", -1);
+                if (baseLeft >= 0) {
+                    long rem = Math.max(0, baseLeft - (isRunning ? nowDelta : 0)) / 1000;
+                    pl = new TextView(ctx);
                     pl.setText(String.format(" left %02d:%02d ", rem / 60, rem % 60));
                     ctrl.addView(pl);
                 }
 
+                ClockBinding binding = new ClockBinding();
+                binding.clockView = clk;
+                binding.leftView = pl;
+                binding.decBtn = !"idle".equals(tStatus) ? tDec : null;
+                binding.baseElapsedMs = baseElapsed;
+                binding.baseLeftMs = baseLeft;
+                binding.running = isRunning;
+                binding.alarm = alarm;
+                clockBindings.add(binding);
+
                 Button tBtn = new Button(ctx);
-                tBtn.setText("idle".equals(tStatus) ? "Start" : ("running".equals(tStatus) ? "Pause" : "Resume"));
+                tBtn.setText("idle".equals(tStatus) ? "Start" : (isRunning ? "Pause" : "Resume"));
                 tBtn.setOnClickListener(v -> FloatingBubblePlugin.dispatchAction(ctx, "timer", stId, actId, null));
                 ctrl.addView(tBtn);
+
+                if (isRunning || "paused".equals(tStatus)) {
+                    Button finBtn = new Button(ctx);
+                    finBtn.setText("Finish");
+                    finBtn.setTextColor(Color.parseColor("#A32019"));
+                    finBtn.setOnClickListener(v -> FloatingBubblePlugin.dispatchAction(ctx, "timer", stId, actId, "finish"));
+                    ctrl.addView(finBtn);
+                }
             }
             row.addView(ctrl);
 
@@ -396,12 +502,19 @@ public class BubbleController {
                 EditText customIn = new EditText(ctx);
                 customIn.setHint("min");
                 customIn.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_SIGNED);
+                String savedDraft = draftInputs.get(stId);
+                if (savedDraft != null) customIn.setText(savedDraft);
+                customIn.setOnFocusChangeListener((v, hasFocus) -> {
+                    if (!hasFocus) draftInputs.put(stId, customIn.getText().toString());
+                });
                 adj.addView(customIn, new LinearLayout.LayoutParams(dp(54), LinearLayout.LayoutParams.WRAP_CONTENT));
                 Button applyBtn = new Button(ctx);
                 applyBtn.setText("Apply");
                 applyBtn.setOnClickListener(v -> {
                     try {
-                        int val = Integer.parseInt(customIn.getText().toString().trim());
+                        String raw = customIn.getText().toString().trim();
+                        draftInputs.remove(stId);
+                        int val = Integer.parseInt(raw);
                         FloatingBubblePlugin.dispatchAction(ctx, "adjust", stId, actId, val);
                     } catch (Exception ignored) {}
                 });
@@ -419,6 +532,9 @@ public class BubbleController {
         LinearLayout.LayoutParams svLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(320));
         root.addView(sv, svLp);
+        if (prevScrollY > 0) {
+            sv.post(() -> sv.scrollTo(0, prevScrollY));
+        }
 
         LinearLayout foot = new LinearLayout(ctx);
         foot.setOrientation(LinearLayout.HORIZONTAL);
@@ -427,7 +543,7 @@ public class BubbleController {
         openBtn.setOnClickListener(v -> {
             closePanel();
             Intent launch = new Intent(ctx, MainActivity.class);
-            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
             ctx.startActivity(launch);
         });
         Button closeBtn = new Button(ctx);

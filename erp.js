@@ -90,6 +90,9 @@
       return new Error('The ERP refused access (check the Firestore rules and the API key restrictions)');
     }
     if (status === 404) {
+      if (/database .* does not exist/i.test(msg)) {
+        return new Error('ERP Firestore database not found: ' + msg);
+      }
       return new Error('ERP database, collection or document not found\u2026');
     }
     if (status === 429) {
@@ -153,15 +156,17 @@
     }
   }
 
+  var DEFAULT_DATABASE_ID = 'ai-studio-pluszonefinancee-81b56110-6dcb-4d53-93e5-bd5cf918283';
+
   function baseDocRoot(cfg) {
     var projectId = encodeURIComponent(String(cfg.projectId).trim());
-    var dbId = encodeURIComponent(String(cfg.databaseId || '(default)').trim() || '(default)');
+    var dbId = encodeURIComponent(String(cfg.databaseId || DEFAULT_DATABASE_ID).trim() || DEFAULT_DATABASE_ID);
     return 'https://firestore.googleapis.com/v1/projects/' + projectId + '/databases/' + dbId + '/documents';
   }
 
   function fullDocName(cfg, docId) {
     var projectId = String(cfg.projectId).trim();
-    var dbId = String(cfg.databaseId || '(default)').trim() || '(default)';
+    var dbId = String(cfg.databaseId || DEFAULT_DATABASE_ID).trim() || DEFAULT_DATABASE_ID;
     var col = String(cfg.collection || 'erp_state').trim() || 'erp_state';
     return 'projects/' + projectId + '/databases/' + dbId + '/documents/' + col + '/' + docId;
   }
@@ -196,11 +201,17 @@
 
   function extractCollections(data) {
     var stateObj = (data && data.state && typeof data.state === 'object') ? data.state : {};
-    var walletsRaw = Array.isArray(data.wallets) ? data.wallets : (Array.isArray(stateObj.wallets) ? stateObj.wallets : []);
+    var walletsRaw = (Array.isArray(data.wallets) && data.wallets.length > 0)
+      ? data.wallets
+      : (Array.isArray(stateObj.wallets) ? stateObj.wallets : (Array.isArray(data.wallets) ? data.wallets : []));
     var txRoot = Array.isArray(data.transactions) ? data.transactions : null;
     var txState = Array.isArray(stateObj.transactions) ? stateObj.transactions : null;
-    var transactions = txRoot || txState || [];
-    var auditLogs = Array.isArray(data.auditLogs) ? data.auditLogs : (Array.isArray(stateObj.auditLogs) ? stateObj.auditLogs : []);
+    var transactions = txRoot || [];
+    var auditRoot = Array.isArray(data.auditLogs) ? data.auditLogs : null;
+    var auditState = Array.isArray(stateObj.auditLogs) ? stateObj.auditLogs : null;
+    var auditLogs = auditRoot || [];
+    var recRoot = Array.isArray(data.receivables) ? data.receivables : null;
+    var recState = Array.isArray(stateObj.receivables) ? stateObj.receivables : null;
     var deletedIds = []
       .concat(Array.isArray(data.deletedEntityIds) ? data.deletedEntityIds : [])
       .concat(Array.isArray(stateObj.deletedEntityIds) ? stateObj.deletedEntityIds : []);
@@ -219,12 +230,64 @@
       };
     });
 
+    var custRoot = Array.isArray(data.customers) ? data.customers : [];
+    var custState = Array.isArray(stateObj.customers) ? stateObj.customers : [];
+    var custMap = {};
+    function parseTs(v) {
+      if (typeof v === 'number' && Number.isFinite(v)) return v;
+      if (typeof v === 'string' && v.trim()) {
+        var parsed = Date.parse(v);
+        if (Number.isFinite(parsed)) return parsed;
+      }
+      return 0;
+    }
+    function addCustCandidate(rawName, rawPhone, rawTs) {
+      var name = typeof rawName === 'string' ? rawName.trim() : '';
+      if (!name || name.toLowerCase() === 'walk-in' || name.toLowerCase() === 'unnamed') return;
+      var phone = typeof rawPhone === 'string' ? rawPhone.trim() : '';
+      var ts = parseTs(rawTs);
+      var key = name.toLowerCase();
+      if (!custMap[key]) {
+        custMap[key] = { name: name, phone: phone, updatedAt: ts };
+      } else {
+        if (ts >= custMap[key].updatedAt) {
+          custMap[key].name = name;
+          custMap[key].updatedAt = ts;
+          if (phone) custMap[key].phone = phone;
+        } else if (!custMap[key].phone && phone) {
+          custMap[key].phone = phone;
+        }
+      }
+    }
+    var rawCustSources = custRoot.concat(custState);
+    for (var ci = 0; ci < rawCustSources.length; ci++) {
+      var rc = rawCustSources[ci];
+      if (!rc || typeof rc !== 'object') continue;
+      if (rc.isArchived || rc.isDeleted || rc.deleted) continue;
+      addCustCandidate(rc.name || rc.customerName || rc.fullName || '', rc.phone || rc.customerPhone || rc.phoneNumber || '', rc.updatedAt || rc.lastUpdatedAt || rc.createdAt);
+    }
+    var rawRecSources = (recRoot || []).concat(recState || []);
+    for (var ri = 0; ri < rawRecSources.length; ri++) {
+      var rr = rawRecSources[ri];
+      if (!rr || typeof rr !== 'object') continue;
+      addCustCandidate(rr.customerName || rr.name || '', rr.customerPhone || rr.phone || '', rr.lastUpdatedAt || rr.date || rr.updatedAt);
+    }
+    var customers = Object.keys(custMap).map(function (k) { return custMap[k]; }).sort(function (a, b) {
+      if ((b.updatedAt || 0) !== (a.updatedAt || 0)) return (b.updatedAt || 0) - (a.updatedAt || 0);
+      return a.name.localeCompare(b.name);
+    });
+
     return {
       wallets: activeWallets,
       transactions: transactions,
       txRoot: txRoot || [],
       txState: txState || [],
+      receivables: recRoot || [],
+      recRoot: recRoot || [],
+      recState: recState || [],
+      customers: customers,
       auditLogs: auditLogs,
+      auditState: auditState || [],
       deletedIds: deletedIds
     };
   }
@@ -235,8 +298,9 @@
     var extracted = extractCollections(data);
     return {
       docId: fetched.docId,
-      transactions: extracted.transactions.length,
-      wallets: extracted.wallets
+      transactions: extracted.txRoot.length + extracted.txState.length,
+      wallets: extracted.wallets,
+      customers: extracted.customers
     };
   }
 
@@ -250,6 +314,7 @@
   async function push(cfg, items, who, opts) {
     validateCfg(cfg);
     var list = Array.isArray(items) ? items : [];
+    var recList = (opts && Array.isArray(opts.receivables)) ? opts.receivables : [];
     var key = encodeURIComponent(String(cfg.apiKey).trim());
     var commitUrl = baseDocRoot(cfg) + ':commit?key=' + key;
     var actorName = who || cfg.operator || 'Counter Operator';
@@ -270,25 +335,59 @@
         activeWalletIds[extracted.wallets[w].id] = true;
       }
 
+      var localWalletAliases = { cash: true, telebirr: true, cbe: true, ebirr: true };
+      function resolveErpWalletId(rawWalletId) {
+        if (rawWalletId && activeWalletIds[rawWalletId]) return rawWalletId;
+        if (rawWalletId && localWalletAliases[rawWalletId]) {
+          var normTarget = String(rawWalletId).toLowerCase().replace(/[^a-z0-9]/g, '');
+          for (var wi = 0; wi < extracted.wallets.length; wi++) {
+            var ew = extracted.wallets[wi];
+            var normName = String(ew.name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+            if (normName === normTarget || normName.indexOf(normTarget) >= 0) {
+              return ew.id;
+            }
+          }
+          if (cfg.walletId && activeWalletIds[cfg.walletId]) {
+            return cfg.walletId;
+          }
+          var cashW = extracted.wallets.find(function (xw) { return String(xw.type || '').toUpperCase() === 'CASH'; });
+          return cashW ? cashW.id : extracted.wallets[0].id;
+        }
+        if (!rawWalletId) {
+          if (cfg.walletId && activeWalletIds[cfg.walletId]) return cfg.walletId;
+          var defCash = extracted.wallets.find(function (xw) { return String(xw.type || '').toUpperCase() === 'CASH'; });
+          return defCash ? defCash.id : extracted.wallets[0].id;
+        }
+        return rawWalletId;
+      }
+
       var existingTxIds = {};
       var allExisting = extracted.txRoot.concat(extracted.txState);
       for (var t = 0; t < allExisting.length; t++) {
         if (allExisting[t] && allExisting[t].id) existingTxIds[allExisting[t].id] = true;
+      }
+      var existingAuditIds = {};
+      var allAudit = extracted.auditLogs.concat(extracted.auditState || []);
+      for (var a = 0; a < allAudit.length; a++) {
+        if (allAudit[a] && allAudit[a].id) existingAuditIds[allAudit[a].id] = true;
       }
       var deletedSet = {};
       for (var d = 0; d < extracted.deletedIds.length; d++) {
         deletedSet[extracted.deletedIds[d]] = true;
       }
 
-      var nextTransactions = extracted.transactions.slice();
+      var nextTransactions = extracted.txRoot.slice();
+      var nextReceivables = extracted.recRoot.slice();
       var nextAuditLogs = extracted.auditLogs.slice();
       var pushedIds = [];
+      var pushedRecIds = [];
 
       for (var i = 0; i < list.length; i++) {
         var entry = list[i];
-        var tx = entry.tx || entry;
-        var aud = entry.audit || null;
+        var tx = cloneRaw(entry.tx || entry);
+        var aud = entry.audit ? cloneRaw(entry.audit) : null;
 
+        tx.walletId = resolveErpWalletId(tx.walletId);
         if (!activeWalletIds[tx.walletId]) {
           throw new Error('Selected wallet is not an active wallet in the ERP');
         }
@@ -300,52 +399,92 @@
         existingTxIds[tx.id] = true;
         nextTransactions.push(tx);
         if (aud) {
-          nextAuditLogs.push(aud);
+          if (aud.diffAfter && aud.diffAfter.walletId !== undefined) aud.diffAfter.walletId = tx.walletId;
+          if (!existingAuditIds[aud.id]) {
+            existingAuditIds[aud.id] = true;
+            nextAuditLogs.push(aud);
+          }
         } else {
-          var auditRec = {
-            id: 'aud-' + tx.id,
-            timestamp: nowIso,
-            actorId: 'counter-app',
-            actorName: actorName,
-            action: 'COUNTER_INCOME_SYNC',
-            entity: 'Transaction',
-            entityId: tx.id,
-            diffAfter: {
-              amount: tx.amount,
-              walletId: tx.walletId,
-              description: tx.description
-            }
-          };
-          if (tx.branch) auditRec.branch = tx.branch;
-          nextAuditLogs.push(auditRec);
+          var auditId = 'audit-counter-' + String(tx.id).replace(/^tx-counter-/, '');
+          if (!existingAuditIds[auditId]) {
+            existingAuditIds[auditId] = true;
+            var auditRec = {
+              id: auditId,
+              timestamp: nowIso,
+              actorId: 'counter-app',
+              actorName: actorName,
+              action: 'COUNTER_INCOME_SYNC',
+              entity: 'Transaction',
+              entityId: tx.id,
+              diffAfter: {
+                amount: tx.amount,
+                walletId: tx.walletId,
+                description: tx.description
+              },
+              branch: tx.branch || 'Main Branch'
+            };
+            nextAuditLogs.push(auditRec);
+          }
         }
         pushedIds.push(tx.id);
       }
 
+      for (var ri = 0; ri < recList.length; ri++) {
+        var rEntry = recList[ri];
+        var rec = cloneRaw(rEntry.rec || rEntry);
+        var rAud = rEntry.audit ? cloneRaw(rEntry.audit) : null;
+        if (!rec || !rec.id) continue;
+        if (rec.walletId) {
+          rec.walletId = resolveErpWalletId(rec.walletId);
+        }
+        if (deletedSet[rec.id]) {
+          pushedRecIds.push(rec.id);
+          continue;
+        }
+        var foundIdx = -1;
+        for (var rj = 0; rj < nextReceivables.length; rj++) {
+          if (nextReceivables[rj] && nextReceivables[rj].id === rec.id) {
+            foundIdx = rj;
+            break;
+          }
+        }
+        if (foundIdx >= 0) nextReceivables[foundIdx] = rec;
+        else nextReceivables.push(rec);
+
+        if (rAud && !existingAuditIds[rAud.id]) {
+          existingAuditIds[rAud.id] = true;
+          nextAuditLogs.push(rAud);
+        }
+        pushedRecIds.push(rec.id);
+      }
+
       var docName = doc.name || fullDocName(cfg, fetched.docId);
-      var updateFields = toFields({
+      var updatePayload = {
         transactions: nextTransactions,
         auditLogs: nextAuditLogs,
         updatedAt: nowIso,
         updatedBy: actorName
-      });
-
-      var commitBody = {
-        writes: [
-          {
-            update: {
-              name: docName,
-              fields: updateFields
-            },
-            updateMask: {
-              fieldPaths: ['transactions', 'auditLogs', 'updatedAt', 'updatedBy']
-            },
-            currentDocument: {
-              updateTime: doc.updateTime
-            }
-          }
-        ]
       };
+      var maskFields = ['transactions', 'auditLogs', 'updatedAt', 'updatedBy'];
+      if (recList.length > 0) {
+        updatePayload.receivables = nextReceivables;
+        maskFields = ['transactions', 'receivables', 'auditLogs', 'updatedAt', 'updatedBy'];
+      }
+      var updateFields = toFields(updatePayload);
+
+      var writeObj = {
+        update: {
+          name: docName,
+          fields: updateFields
+        },
+        updateMask: {
+          fieldPaths: maskFields
+        }
+      };
+      if (doc.updateTime) {
+        writeObj.currentDocument = { updateTime: doc.updateTime };
+      }
+      var commitBody = { writes: [writeObj] };
 
       try {
         await requestJson(commitUrl, {
@@ -353,7 +492,7 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(commitBody)
         }, opts);
-        return { docId: fetched.docId, txIds: pushedIds };
+        return { docId: fetched.docId, txIds: pushedIds, recIds: pushedRecIds };
       } catch (err) {
         if (isConflictError(err)) {
           if (attempt < 4) continue;
@@ -367,16 +506,20 @@
   }
 
   function buildTransaction(session, cfg, delta, n, now) {
-    var device = cfg.device || '0000';
-    var id = 'tx-counter-' + device + '-' + session.id + (n > 1 ? '-' + n : '');
+    var idSuffix = n > 1 ? ('-' + n) : '';
+    var id = 'tx-counter-' + session.id + idSuffix;
     var dateMs = (n === 1 && session.finishedAt) ? session.finishedAt : now;
     var stationsStr = (session.stationsUsed && session.stationsUsed.length > 0)
       ? session.stationsUsed.map(function (s) { return s.name; }).join(', ')
       : session.stationId;
     var suffix = n > 1 ? ' (rest paid)' : (session.paid ? '' : ' (advance)');
-    var description = stationsStr + ' - ' + session.id + suffix;
+    var custTag = session.customerName ? (' · ' + session.customerName) : '';
+    var description = stationsStr + ' - ' + session.id + custTag + suffix;
 
     var noteParts = ['Sent from Game Counter'];
+    if (session.customerName) {
+      noteParts.push('customer: ' + session.customerName);
+    }
     var keys = Object.keys(session.items || {});
     for (var i = 0; i < keys.length; i++) {
       var it = session.items[keys[i]];
@@ -395,6 +538,9 @@
     if ((session.deposit || 0) > 0) {
       noteParts.push('paid in advance ' + session.deposit);
     }
+    if (session.walletName) {
+      noteParts.push('wallet: ' + session.walletName);
+    }
     if (session.split && session.split.on && session.split.players) {
       var plNotes = [];
       for (var p = 0; p < session.split.players.length; p++) {
@@ -411,28 +557,27 @@
       if (plNotes.length > 0) noteParts.push('loser pays: ' + plNotes.join(', '));
     }
 
+    var branchName = (cfg.branch && String(cfg.branch).trim()) ? String(cfg.branch).trim() : 'Main Branch';
     var tx = {
       id: id,
       date: new Date(dateMs).toISOString(),
       type: 'INCOME',
       amount: delta,
-      walletId: session.walletId || cfg.walletId,
-      category: cfg.category || 'Daily Income',
+      walletId: session.walletId || cfg.walletId || '',
+      category: cfg.category || 'Game Revenue',
       description: description,
       creatorId: 'counter-app',
       creatorName: cfg.operator || 'Counter Operator',
+      branch: branchName,
       notes: noteParts.join(' \u00b7 '),
       refType: 'GAME_SESSION',
-      refId: session.id,
+      refId: session.stationId || session.id,
       source: 'manual',
       lastUpdatedAt: new Date(now).toISOString()
     };
-    if (cfg.branch && String(cfg.branch).trim()) {
-      tx.branch = String(cfg.branch).trim();
-    }
 
     var audit = {
-      id: 'aud-' + id + '-' + now,
+      id: 'audit-counter-' + session.id + idSuffix,
       timestamp: new Date(now).toISOString(),
       actorId: 'counter-app',
       actorName: cfg.operator || 'Counter Operator',
@@ -443,11 +588,81 @@
         amount: tx.amount,
         walletId: tx.walletId,
         description: tx.description
-      }
+      },
+      branch: branchName
     };
-    if (tx.branch) audit.branch = tx.branch;
 
     return { tx: tx, audit: audit };
+  }
+
+  function roundMoney(n) {
+    var v = Math.round(Number(n) * 100) / 100;
+    return v === 0 ? 0 : v;
+  }
+
+  function buildReceivable(session, cfg, now) {
+    var total = roundMoney(session.total || 0);
+    var paidAmount = session.paid ? total : roundMoney(Math.min(session.deposit || 0, total));
+    var remainingAmount = session.paid ? 0 : roundMoney(Math.max(0, total - paidAmount));
+    var status = session.paid ? 'PAID' : (paidAmount > 0 ? 'PARTIAL' : 'UNPAID');
+    var stationsStr = (session.stationsUsed && session.stationsUsed.length > 0)
+      ? session.stationsUsed.map(function (s) { return s.name; }).join(', ')
+      : (session.stationId || '');
+    var custName = (typeof session.customerName === 'string' && session.customerName.trim())
+      ? session.customerName.trim()
+      : 'Walk-in';
+    var custPhone = typeof session.customerPhone === 'string' ? session.customerPhone.trim() : '';
+    var branchName = (cfg.branch && String(cfg.branch).trim()) ? String(cfg.branch).trim() : 'Main Branch';
+    var id = 'rec-counter-' + session.id;
+    var noteParts = ['Sent from Game Counter', 'Receivable', 'customer: ' + custName];
+    if (custPhone) noteParts.push('phone: ' + custPhone);
+    if (session.walletName) noteParts.push('wallet: ' + session.walletName);
+
+    var rec = {
+      id: id,
+      type: 'RECEIVABLE',
+      customerName: custName,
+      customerPhone: custPhone,
+      date: new Date(session.finishedAt || now).toISOString(),
+      amount: total,
+      paidAmount: paidAmount,
+      remainingAmount: remainingAmount,
+      balance: remainingAmount,
+      status: status,
+      walletId: session.paid ? (session.walletId || cfg.walletId || '') : (session.walletId || ''),
+      category: cfg.category || 'Game Revenue',
+      branch: branchName,
+      description: stationsStr + ' - ' + session.id + ' \u00b7 ' + custName,
+      notes: noteParts.join(' \u00b7 '),
+      refType: 'GAME_SESSION',
+      refId: session.id,
+      stationId: session.stationId || session.id,
+      creatorId: 'counter-app',
+      creatorName: cfg.operator || 'Counter Operator',
+      source: 'manual',
+      lastUpdatedAt: new Date(now).toISOString(),
+      paidAt: session.paidAt ? new Date(session.paidAt).toISOString() : ''
+    };
+
+    var audit = {
+      id: 'audit-rec-counter-' + session.id + '-' + status + '-' + Math.round(paidAmount * 100),
+      timestamp: new Date(now).toISOString(),
+      actorId: 'counter-app',
+      actorName: cfg.operator || 'Counter Operator',
+      action: 'COUNTER_RECEIVABLE_SYNC',
+      entity: 'Receivable',
+      entityId: id,
+      diffAfter: {
+        customerName: custName,
+        amount: total,
+        paidAmount: paidAmount,
+        remainingAmount: remainingAmount,
+        status: status
+      },
+      branch: branchName
+    };
+
+    return { rec: rec, audit: audit };
   }
 
   return {
@@ -457,6 +672,7 @@
     toFields: toFields,
     test: test,
     push: push,
-    buildTransaction: buildTransaction
+    buildTransaction: buildTransaction,
+    buildReceivable: buildReceivable
   };
 }));
