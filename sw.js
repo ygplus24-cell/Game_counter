@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pz-game-counter-v34';
+const CACHE_NAME = 'pz-game-counter-v35';
 const ASSETS = [
   './',
   './index.html',
@@ -15,6 +15,86 @@ const ASSETS = [
   './screenshot-mobile.png',
   './screenshot-wide.png'
 ];
+
+const scheduledAlerts = new Map();
+const lastShownAt = new Map();
+
+function clearAlertTimers(key) {
+  if (!key) return;
+  const entry = scheduledAlerts.get(key);
+  if (entry && Array.isArray(entry.timers)) {
+    for (let i = 0; i < entry.timers.length; i++) {
+      clearTimeout(entry.timers[i]);
+    }
+  }
+  scheduledAlerts.delete(key);
+}
+
+function clearAllAlertTimers() {
+  for (const key of Array.from(scheduledAlerts.keys())) {
+    clearAlertTimers(key);
+  }
+}
+
+function closeNotificationsByTag(tag) {
+  if (!self.registration || !self.registration.getNotifications) return Promise.resolve();
+  return self.registration.getNotifications(tag ? { tag } : undefined)
+    .then((list) => {
+      for (let i = 0; i < list.length; i++) {
+        list[i].close();
+      }
+    })
+    .catch(() => {});
+}
+
+function showAlarmNotification(alert) {
+  if (!self.registration || !self.registration.showNotification) return Promise.resolve();
+  const key = alert.key || 'alarm';
+  lastShownAt.set(key, Date.now());
+  const title = alert.title || 'PlusZone Timer';
+  const baseOpts = {
+    body: alert.body || 'Time is up',
+    icon: './icon-192.png',
+    badge: './icon-192.png',
+    tag: 'pz-alarm-' + key,
+    renotify: true,
+    requireInteraction: true,
+    vibrate: [400, 150, 400, 150, 400],
+    data: {
+      key,
+      sessionId: alert.sessionId || '',
+      itemKey: alert.itemKey || ''
+    }
+  };
+  const optsWithAction = Object.assign({}, baseOpts, {
+    actions: [{ action: 'stop', title: 'Stop alarm' }]
+  });
+  return self.registration.showNotification(title, optsWithAction)
+    .catch(() => self.registration.showNotification(title, baseOpts))
+    .catch(() => {});
+}
+
+function scheduleAlertEntry(alert) {
+  if (!alert || !alert.key || typeof alert.fireAt !== 'number') return;
+  clearAlertTimers(alert.key);
+
+  const timers = [];
+  const firstDelay = Math.max(0, alert.fireAt - Date.now());
+  const maxRepeats = alert.noRepeat ? 1 : 10;
+
+  for (let idx = 0; idx < maxRepeats; idx++) {
+    const delay = firstDelay + idx * 60000;
+    const tid = setTimeout(() => {
+      const prevShown = lastShownAt.get(alert.key) || 0;
+      if (Date.now() - prevShown >= 20000) {
+        showAlarmNotification(alert);
+      }
+    }, delay);
+    timers.push(tid);
+  }
+
+  scheduledAlerts.set(alert.key, { alert, timers });
+}
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -33,6 +113,77 @@ self.addEventListener('activate', (event) => {
           .map((key) => caches.delete(key))
       );
     }).then(() => self.clients.claim())
+  );
+});
+
+self.addEventListener('message', (event) => {
+  const data = event.data;
+  if (!data || !data.type) return;
+
+  if (data.type === 'SYNC_ALERTS') {
+    clearAllAlertTimers();
+    const alerts = Array.isArray(data.alerts) ? data.alerts : [];
+    for (let i = 0; i < alerts.length; i++) {
+      scheduleAlertEntry(alerts[i]);
+    }
+  } else if (data.type === 'MARK_ALARM_SHOWN') {
+    if (data.key) {
+      lastShownAt.set(data.key, typeof data.at === 'number' ? data.at : Date.now());
+    }
+  } else if (data.type === 'CANCEL_ALERT') {
+    if (data.key) {
+      clearAlertTimers(data.key);
+      event.waitUntil(closeNotificationsByTag('pz-alarm-' + data.key));
+    }
+  } else if (data.type === 'CANCEL_ALL_ALERTS') {
+    clearAllAlertTimers();
+    event.waitUntil(closeNotificationsByTag(''));
+  }
+});
+
+self.addEventListener('notificationclick', (event) => {
+  const notif = event.notification;
+  const data = (notif && notif.data) || {};
+  notif.close();
+
+  if (data.key) {
+    clearAlertTimers(data.key);
+  }
+
+  const msg = {
+    type: 'STOP_ALARM',
+    key: data.key || '',
+    sessionId: data.sessionId || '',
+    itemKey: data.itemKey || ''
+  };
+
+  if (event.action === 'stop') {
+    event.waitUntil(
+      self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
+        for (let i = 0; i < clients.length; i++) {
+          clients[i].postMessage(msg);
+        }
+      })
+    );
+    return;
+  }
+
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
+      if (clients && clients.length > 0) {
+        for (let i = 0; i < clients.length; i++) {
+          clients[i].postMessage(msg);
+        }
+        if (typeof clients[0].focus === 'function') {
+          return clients[0].focus();
+        }
+        return undefined;
+      }
+      if (self.clients.openWindow) {
+        return self.clients.openWindow('./index.html');
+      }
+      return undefined;
+    })
   );
 });
 

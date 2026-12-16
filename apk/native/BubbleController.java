@@ -6,9 +6,15 @@ import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.drawable.GradientDrawable;
+import android.media.AudioAttributes;
+import android.media.Ringtone;
+import android.media.RingtoneManager;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
 import android.provider.Settings;
 import android.text.InputType;
 import android.util.DisplayMetrics;
@@ -46,6 +52,8 @@ public class BubbleController {
     private long snapshotAt = System.currentTimeMillis();
     private final List<ClockBinding> clockBindings = new ArrayList<>();
     private final Map<String, String> draftInputs = new HashMap<>();
+    private final Map<String, Long> stationLastCueAt = new HashMap<>();
+    private Ringtone fallbackRingtone;
 
     private static class ClockBinding {
         TextView clockView;
@@ -62,6 +70,17 @@ public class BubbleController {
         public void run() {
             if (panelOpen && panelView != null) {
                 updateClockLabels();
+                handler.postDelayed(this, 1000);
+            }
+        }
+    };
+
+    private final Runnable alarmMonitorRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!shown) return;
+            checkBubbleAlarms();
+            if (needsAlarmMonitor()) {
                 handler.postDelayed(this, 1000);
             }
         }
@@ -134,6 +153,7 @@ public class BubbleController {
         fabView = buildFabView();
         wm.addView(fabView, fabParams);
         shown = true;
+        restartAlarmMonitor();
     }
 
     public void showLast() {
@@ -145,6 +165,7 @@ public class BubbleController {
         if (shown) {
             refreshFab();
             if (panelOpen) rebuildPanelContent();
+            restartAlarmMonitor();
         }
     }
 
@@ -153,9 +174,12 @@ public class BubbleController {
         if (!shown) return;
         refreshFab();
         if (panelOpen) rebuildPanelContent();
+        restartAlarmMonitor();
     }
 
     public void hide() {
+        handler.removeCallbacks(alarmMonitorRunnable);
+        stopFallbackRingtone();
         closePanel();
         if (shown && fabView != null) {
             try { wm.removeView(fabView); } catch (Exception ignored) {}
@@ -170,8 +194,127 @@ public class BubbleController {
                 stations = new JSONArray(json);
                 lastJson = json;
                 snapshotAt = System.currentTimeMillis();
+                for (int i = 0; i < stations.length(); i++) {
+                    JSONObject st = stations.optJSONObject(i);
+                    if (st != null && !isStationDueNow(st, 0)) {
+                        stationLastCueAt.remove(st.optString("id"));
+                    }
+                }
             }
         } catch (Exception ignored) {}
+    }
+
+    private boolean isStationDueNow(JSONObject st, long nowDelta) {
+        if (st == null) return false;
+        if (st.optBoolean("alarm", false)) return true;
+        long rem = st.optLong("stationAlertRemainMs", -1);
+        return rem >= 0 && nowDelta >= rem;
+    }
+
+    private boolean needsAlarmMonitor() {
+        if (!shown) return false;
+        for (int i = 0; i < stations.length(); i++) {
+            JSONObject st = stations.optJSONObject(i);
+            if (st == null) continue;
+            if (st.optBoolean("alarm", false) || st.optLong("stationAlertRemainMs", -1) >= 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void restartAlarmMonitor() {
+        handler.removeCallbacks(alarmMonitorRunnable);
+        if (needsAlarmMonitor()) {
+            handler.postDelayed(alarmMonitorRunnable, 1000);
+        }
+    }
+
+    private void stopFallbackRingtone() {
+        try {
+            if (fallbackRingtone != null && fallbackRingtone.isPlaying()) {
+                fallbackRingtone.stop();
+            }
+        } catch (Exception ignored) {}
+        fallbackRingtone = null;
+    }
+
+    private void triggerBackgroundAlarmCue(boolean playFallbackRingtone) {
+        try {
+            Vibrator vib = (Vibrator) ctx.getSystemService(Context.VIBRATOR_SERVICE);
+            if (vib != null && vib.hasVibrator()) {
+                long[] pattern = new long[]{0, 350, 150, 350, 150, 350};
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    AudioAttributes attrs = new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_ALARM)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build();
+                    vib.vibrate(VibrationEffect.createWaveform(pattern, -1), attrs);
+                } else {
+                    vib.vibrate(pattern, -1);
+                }
+            }
+        } catch (Exception ignored) {}
+
+        if (playFallbackRingtone) {
+            try {
+                stopFallbackRingtone();
+                Uri uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM);
+                if (uri == null) uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+                if (uri != null) {
+                    Ringtone rt = RingtoneManager.getRingtone(ctx, uri);
+                    if (rt != null) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                            rt.setAudioAttributes(new AudioAttributes.Builder()
+                                    .setUsage(AudioAttributes.USAGE_ALARM)
+                                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                                    .build());
+                        }
+                        rt.play();
+                        fallbackRingtone = rt;
+                        handler.postDelayed(this::stopFallbackRingtone, 3000);
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private void checkBubbleAlarms() {
+        long now = System.currentTimeMillis();
+        long delta = Math.max(0, now - snapshotAt);
+        boolean newlyDue = false;
+        boolean cueDue = false;
+        boolean soundFallbackNeeded = false;
+
+        for (int i = 0; i < stations.length(); i++) {
+            JSONObject st = stations.optJSONObject(i);
+            if (st == null) continue;
+            String stId = st.optString("id");
+            boolean wasStaticAlarm = st.optBoolean("alarm", false);
+            boolean dueNow = isStationDueNow(st, delta);
+            if (!dueNow) continue;
+
+            Long prevCue = stationLastCueAt.get(stId);
+            if (prevCue == null) {
+                stationLastCueAt.put(stId, now);
+                if (!wasStaticAlarm) newlyDue = true;
+                cueDue = true;
+            } else if (now - prevCue >= 60000) {
+                stationLastCueAt.put(stId, now);
+                cueDue = true;
+            }
+            if (st.optBoolean("soundOn", true) && !st.optBoolean("nativeNotifGranted", true)) {
+                soundFallbackNeeded = true;
+            }
+        }
+
+        if (newlyDue) {
+            refreshFab();
+            if (panelOpen) rebuildPanelContent();
+        }
+        if (cueDue) {
+            triggerBackgroundAlarmCue(soundFallbackNeeded);
+        }
     }
 
     private View buildFabView() {
@@ -255,9 +398,10 @@ public class BubbleController {
 
     private void updateBadgeView(TextView badge) {
         int alarms = 0;
+        long delta = Math.max(0, System.currentTimeMillis() - snapshotAt);
         for (int i = 0; i < stations.length(); i++) {
             JSONObject st = stations.optJSONObject(i);
-            if (st != null && st.optBoolean("alarm", false)) alarms++;
+            if (isStationDueNow(st, delta)) alarms++;
         }
         if (alarms > 0) {
             badge.setVisibility(View.VISIBLE);
@@ -371,7 +515,7 @@ public class BubbleController {
             String stId = st.optString("id");
             String actId = st.optString("actId");
             String kind = st.optString("kind", "game");
-            boolean alarm = st.optBoolean("alarm", false);
+            boolean alarm = isStationDueNow(st, nowDelta);
             boolean blocked = st.optBoolean("blocked", false);
 
             LinearLayout row = new LinearLayout(ctx);
