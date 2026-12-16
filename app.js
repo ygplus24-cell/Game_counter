@@ -591,6 +591,26 @@
           bubbleAdjustInputs[el.getAttribute('data-st')] = el.value;
         }
       });
+      doc.body.addEventListener('keydown', function (e) {
+        if (!isEnterKey(e)) return;
+        var el = e.target;
+        if (el && el.getAttribute && el.getAttribute('data-bbind') === 'adj') {
+          e.preventDefault();
+          bubbleAdjustInputs[el.getAttribute('data-st')] = el.value;
+          var form = el.closest('form');
+          var btn = form ? form.querySelector('[data-bact="adj-custom"]') : null;
+          if (btn) handleBubblePanelAction(btn);
+        }
+      });
+      doc.body.addEventListener('submit', function (e) {
+        var form = e.target;
+        if (!form || !form.getAttribute || form.getAttribute('data-benter-act') !== 'adj-custom') return;
+        e.preventDefault();
+        var inp = form.querySelector('[data-bbind="adj"]');
+        if (inp) bubbleAdjustInputs[inp.getAttribute('data-st')] = inp.value;
+        var btn = form.querySelector('[data-bact="adj-custom"]');
+        if (btn) handleBubblePanelAction(btn);
+      });
       doc.body.addEventListener('click', function (e) {
         var el = e.target.closest('[data-bact]');
         if (!el) return;
@@ -1228,6 +1248,12 @@
   var SVG_BELL = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path><path d="M13.73 21a2 2 0 0 1-3.46 0"></path></svg>';
   var SVG_SWAP = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="17 1 21 5 17 9"></polyline><path d="M3 11V9a4 4 0 0 1 4-4h14"></path><polyline points="7 23 3 19 7 15"></polyline><path d="M21 13v2a4 4 0 0 1-4 4H3"></path></svg>';
   var SVG_CHECK = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>';
+  var SR_SUBMIT = '<button class="sr-submit" type="submit" tabindex="-1" aria-hidden="true">Go</button>';
+
+  function isEnterKey(e) {
+    if (!e || e.isComposing) return false;
+    return e.key === 'Enter' || e.keyCode === 13;
+  }
 
   function activeActFor(st, s) {
     var chosen = selectedAct[st.id];
@@ -1475,35 +1501,35 @@
         html += '</div>';
 
         if (tStatus === 'idle') {
-          html += '<div class="st-pill-row">';
+          html += '<form class="st-pill-row" data-enter-act="t-start-earlier">';
           html += '<label class="st-row-label" for="card-se-' + esc(key) + '">Started earlier</label>';
-          html += '<input id="card-se-' + esc(key) + '" class="input-pill-num input-earlier cap-time-input" type="number" inputmode="numeric" min="0" max="600" placeholder="minutes ago" data-bind="earlier-input" data-key="' + esc(key) + '" value="' + esc(earlierInputs[key] || '') + '" />';
+          html += '<input id="card-se-' + esc(key) + '" class="input-pill-num input-earlier cap-time-input" type="number" inputmode="numeric" enterkeyhint="go" min="0" max="600" placeholder="minutes ago" data-bind="earlier-input" data-key="' + esc(key) + '" value="' + esc(earlierInputs[key] || '') + '" />';
           html += '<span class="st-row-unit">min ago</span>';
           html += '<button class="btn sm btn-cap-sm btn-start-green" type="button" data-act="t-start-earlier" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-key="' + esc(key) + '">Start</button>';
-          html += '</div>';
+          html += SR_SUBMIT + '</form>';
         } else {
-          html += '<div class="st-pill-row">';
+          html += '<form class="st-pill-row" data-enter-act="t-adj-custom">';
           html += '<span class="st-row-label">Adjust time</span>';
           html += '<button class="btn pale sm btn-adj" type="button" data-act="t-adj" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-min="-1">\u22121</button>';
           html += '<button class="btn pale sm btn-adj" type="button" data-act="t-adj" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-min="1">+1</button>';
           html += '<button class="btn pale sm btn-adj" type="button" data-act="t-adj" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-min="5">+5</button>';
-          html += '<input class="input-pill-num input-adj" type="number" inputmode="numeric" placeholder="\u00b1 min" data-bind="adj-input" data-key="' + esc(key) + '" value="' + esc(adjustInputs[key] || '') + '" />';
+          html += '<input class="input-pill-num input-adj" type="number" inputmode="numeric" enterkeyhint="done" placeholder="\u00b1 min" data-bind="adj-input" data-key="' + esc(key) + '" value="' + esc(adjustInputs[key] || '') + '" />';
           html += '<button class="btn sm btn-cap-sm btn-start-green" type="button" data-act="t-adj-custom" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-key="' + esc(key) + '">Apply</button>';
-          html += '</div>';
+          html += SR_SUBMIT + '</form>';
         }
 
         var limitVal = it && it.limitMin > 0 ? String(it.limitMin) : '';
-        html += '<div class="st-pill-row limit-row">';
+        html += '<form class="st-pill-row limit-row" data-enter-act="limit-input">';
         html += '<label class="st-row-label" for="card-al-' + esc(key) + '">Alert at</label>';
         html += '<button class="pbtn pbtn-step" type="button" data-act="limit-step" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-delta="-1" aria-label="Decrease alert minutes">\u2212</button>';
-        html += '<input id="card-al-' + esc(key) + '" class="input-pill-num input-alert cap-alert-input" type="number" inputmode="numeric" min="0" max="600" placeholder="min" data-act="limit-input" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" value="' + esc(limitVal) + '" />';
+        html += '<input id="card-al-' + esc(key) + '" class="input-pill-num input-alert cap-alert-input" type="number" inputmode="numeric" enterkeyhint="done" min="0" max="600" placeholder="min" data-act="limit-input" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" value="' + esc(limitVal) + '" />';
         html += '<button class="pbtn pbtn-step" type="button" data-act="limit-step" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-delta="1" aria-label="Increase alert minutes">+</button>';
         html += '<span class="st-row-unit">min</span>';
         if (ams > 0 && s && it) {
           var stText = ms >= ams ? ("Time's up +" + Core.formatClock(ms - ams)) : (tStatus === 'running' ? ('rings in ' + Core.formatClock(ams - ms)) : ('limit ' + Math.round(Core.alertMin(it)) + ' min'));
           html += '<span class="alert-status limtxt' + (ms >= ams ? ' up' : '') + ' tabular" data-live="alert-status" data-sid="' + esc(s.id) + '" data-key="' + esc(key) + '">' + esc(stText) + '</span>';
         }
-        html += '</div>';
+        html += SR_SUBMIT + '</form>';
       }
       html += '</div>'; // st-body
 
@@ -1637,12 +1663,12 @@
       }
 
       if (tStatus === 'idle') {
-        html += '<div class="started-earlier">';
+        html += '<form class="started-earlier" data-enter-act="t-start-earlier">';
         html += '<label for="se-' + esc(key) + '">Played earlier</label>';
-        html += '<input id="se-' + esc(key) + '" class="input input-sm" type="number" inputmode="numeric" min="0" max="600" placeholder="min" data-bind="earlier-input" data-key="' + esc(key) + '" value="' + esc(earlierInputs[key] || '') + '" />';
+        html += '<input id="se-' + esc(key) + '" class="input input-sm" type="number" inputmode="numeric" enterkeyhint="go" min="0" max="600" placeholder="min" data-bind="earlier-input" data-key="' + esc(key) + '" value="' + esc(earlierInputs[key] || '') + '" />';
         html += '<button class="btn btn-sm btn-primary" type="button" data-act="t-start-earlier" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-key="' + esc(key) + '">Start running</button>';
         html += '<button class="btn btn-sm btn-soft" type="button" data-act="t-log-earlier" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-key="' + esc(key) + '">Log exact</button>';
-        html += '</div>';
+        html += SR_SUBMIT + '</form>';
         html += '<div class="chip-row">';
         html += '<span class="muted-note" style="font-size:12px;">Quick fill:</span>';
         var earlyPresets = [5, 7, 8, 10, 15];
@@ -1653,16 +1679,16 @@
       }
 
       var limitVal = it && it.limitMin > 0 ? String(it.limitMin) : '';
-      html += '<div class="alert-row">';
+      html += '<form class="alert-row" data-enter-act="limit-input">';
       html += '<span style="font-weight:600;color:var(--muted);">Alert at</span>';
       html += '<button class="btn btn-xs" type="button" data-act="limit-step" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-delta="-1">\u22121</button>';
-      html += '<input class="input input-sm" type="number" inputmode="numeric" min="0" max="600" placeholder="min" data-act="limit-input" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" value="' + esc(limitVal) + '" />';
+      html += '<input class="input input-sm" type="number" inputmode="numeric" enterkeyhint="done" min="0" max="600" placeholder="min" data-act="limit-input" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" value="' + esc(limitVal) + '" />';
       html += '<button class="btn btn-xs" type="button" data-act="limit-step" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-delta="1">+1</button>';
       if (ams > 0 && it) {
         var stText = ms >= ams ? ("Time's up +" + Core.formatClock(ms - ams)) : (tStatus === 'running' ? ('rings in ' + Core.formatClock(ams - ms)) : ('limit ' + Math.round(Core.alertMin(it)) + ' min'));
         html += '<span class="alert-status' + (ms >= ams ? ' up' : '') + ' tabular" data-live="alert-status" data-sid="' + esc(s.id) + '" data-key="' + esc(key) + '">' + esc(stText) + '</span>';
       }
-      html += '</div>';
+      html += SR_SUBMIT + '</form>';
       html += '<div class="chip-row">';
       var limPresets = [5, 7, 8, 10, 15];
       for (var lp = 0; lp < limPresets.length; lp++) {
@@ -1674,13 +1700,13 @@
       html += '</div>';
 
       if (tStatus !== 'idle') {
-        html += '<div class="adjust-row">';
+        html += '<form class="adjust-row" data-enter-act="t-adj-custom">';
         html += '<button class="btn btn-xs" type="button" data-act="t-adj" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-min="-1">\u22121m</button>';
         html += '<button class="btn btn-xs" type="button" data-act="t-adj" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-min="1">+1m</button>';
         html += '<button class="btn btn-xs" type="button" data-act="t-adj" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-min="5">+5m</button>';
-        html += '<input class="input input-sm" type="number" inputmode="numeric" placeholder="\u00b1min" data-bind="adj-input" data-key="' + esc(key) + '" value="' + esc(adjustInputs[key] || '') + '" />';
+        html += '<input class="input input-sm" type="number" inputmode="numeric" enterkeyhint="done" placeholder="\u00b1min" data-bind="adj-input" data-key="' + esc(key) + '" value="' + esc(adjustInputs[key] || '') + '" />';
         html += '<button class="btn btn-xs btn-soft" type="button" data-act="t-adj-custom" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-key="' + esc(key) + '">Apply</button>';
-        html += '</div>';
+        html += SR_SUBMIT + '</form>';
       }
 
       html += '<div class="prepay-box">';
@@ -1695,14 +1721,14 @@
       }
       html += '</div>';
 
-      html += '<div class="chip-row">';
+      html += '<form class="chip-row" data-enter-act="prepay-add-btn">';
       var pPresets = [5, 10, 20, 50, 100];
       for (var pp = 0; pp < pPresets.length; pp++) {
         html += '<button class="btn btn-xs" type="button" data-act="prepay-preview" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-key="' + esc(key) + '" data-amt="' + pPresets[pp] + '">' + pPresets[pp] + '</button>';
       }
-      html += '<input class="input input-sm" type="number" step="5" inputmode="numeric" placeholder="' + esc(cur) + '" data-bind="prepay-input" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-key="' + esc(key) + '" value="' + esc(prepayInputs[key] || '') + '" />';
+      html += '<input class="input input-sm" type="number" step="5" inputmode="numeric" enterkeyhint="go" placeholder="' + esc(cur) + '" data-bind="prepay-input" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-key="' + esc(key) + '" value="' + esc(prepayInputs[key] || '') + '" />';
       html += '<button class="btn btn-xs btn-primary" type="button" data-act="prepay-add-btn" data-st="' + esc(st.id) + '" data-aid="' + esc(act.id) + '" data-key="' + esc(key) + '">Pay for birr</button>';
-      html += '</div>';
+      html += SR_SUBMIT + '</form>';
 
       html += '<div data-prepay-live="' + esc(key) + '">' + buildPrepayPreviewHtml(st.id, act.id, key, st.name, act.name, tPrice, iv, cur, prepayInputs[key]) + '</div>';
 
@@ -1754,10 +1780,10 @@
           html += '</div></div>';
         }
         if (pTots.players.length < 6) {
-          html += '<div class="chip-row" style="margin-top:4px;">';
-          html += '<input class="input" style="flex:1;min-width:120px;" type="text" maxlength="16" placeholder="Player name" data-bind="player-input" data-st="' + esc(st.id) + '" value="' + esc(playerInputs[st.id] || '') + '" />';
+          html += '<form class="chip-row" style="margin-top:4px;" data-enter-act="add-player">';
+          html += '<input class="input" style="flex:1;min-width:120px;" type="text" maxlength="16" enterkeyhint="done" placeholder="Player name" data-bind="player-input" data-st="' + esc(st.id) + '" value="' + esc(playerInputs[st.id] || '') + '" />';
           html += '<button class="btn btn-sm btn-soft" type="button" data-act="add-player" data-st="' + esc(st.id) + '">+ Add player</button>';
-          html += '</div>';
+          html += SR_SUBMIT + '</form>';
         }
         html += '</div>';
       } else {
@@ -1791,10 +1817,10 @@
         html += '<button class="btn btn-sm" type="button" data-act="do-extra" data-st="' + esc(st.id) + '" data-aid="' + esc(targetAct.id) + '" data-amt="' + amt + '">+' + amt + '</button>';
       }
       html += '</div>';
-      html += '<div class="chip-row">';
-      html += '<input class="input" style="flex:1;" type="number" step="0.01" inputmode="decimal" placeholder="Other amount" data-bind="extra-input" data-st="' + esc(st.id) + '" value="' + esc(extraInputs[st.id] || '') + '" />';
+      html += '<form class="chip-row" data-enter-act="do-extra-custom">';
+      html += '<input class="input" style="flex:1;" type="number" step="0.01" inputmode="decimal" enterkeyhint="go" placeholder="Other amount" data-bind="extra-input" data-st="' + esc(st.id) + '" value="' + esc(extraInputs[st.id] || '') + '" />';
       html += '<button class="btn btn-sm btn-primary" type="button" data-act="do-extra-custom" data-st="' + esc(st.id) + '" data-aid="' + esc(targetAct.id) + '">Add</button>';
-      html += '</div>';
+      html += SR_SUBMIT + '</form>';
       if (targetIt && targetIt.extras && targetIt.extras.length > 0) {
         html += '<div class="chip-row">';
         for (var exi = 0; exi < targetIt.extras.length; exi++) {
@@ -1811,14 +1837,14 @@
       }
       html += '</div>';
       var di = depositInputs[st.id] || { add: '', set: '' };
-      html += '<div class="chip-row">';
-      html += '<input class="input" style="flex:1;" type="number" step="0.01" inputmode="decimal" placeholder="Add another amount" data-bind="dep-add" data-st="' + esc(st.id) + '" value="' + esc(di.add || '') + '" />';
+      html += '<form class="chip-row" data-enter-act="do-dep-custom">';
+      html += '<input class="input" style="flex:1;" type="number" step="0.01" inputmode="decimal" enterkeyhint="go" placeholder="Add another amount" data-bind="dep-add" data-st="' + esc(st.id) + '" value="' + esc(di.add || '') + '" />';
       html += '<button class="btn btn-sm btn-primary" type="button" data-act="do-dep-custom" data-st="' + esc(st.id) + '">Add</button>';
-      html += '</div>';
-      html += '<div class="chip-row">';
-      html += '<input class="input" style="flex:1;" type="number" step="0.01" inputmode="decimal" placeholder="Paid in total" data-bind="dep-set" data-st="' + esc(st.id) + '" value="' + esc(di.set || '') + '" />';
+      html += SR_SUBMIT + '</form>';
+      html += '<form class="chip-row" data-enter-act="do-dep-set">';
+      html += '<input class="input" style="flex:1;" type="number" step="0.01" inputmode="decimal" enterkeyhint="done" placeholder="Paid in total" data-bind="dep-set" data-st="' + esc(st.id) + '" value="' + esc(di.set || '') + '" />';
       html += '<button class="btn btn-sm btn-soft" type="button" data-act="do-dep-set" data-st="' + esc(st.id) + '">Set total</button>';
-      html += '</div>';
+      html += SR_SUBMIT + '</form>';
       if (s && s.deposits && s.deposits.length > 0) {
         for (var dp = 0; dp < s.deposits.length; dp++) {
           var dep = s.deposits[dp];
@@ -2001,10 +2027,10 @@
       if (bal.deposit < bal.total && !isEmptyFin && finishUnpaidOpen[st.id]) {
         var cErr = customerErrors[st.id] || '';
         var finishCustVal = customerInputs[st.id] || '';
-        html += '<div class="unpaid-reg-box' + (cErr ? ' is-error' : '') + '">';
+        html += '<form class="unpaid-reg-box' + (cErr ? ' is-error' : '') + '" data-enter-act="do-finish">';
         html += '<div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap;"><strong>Register receivable</strong><span class="muted-note">Balance ' + Core.formatMoney(bal.due, cur) + '</span></div>';
-        html += '<input id="finish-cust-' + esc(st.id) + '" class="input" type="text" maxlength="60" placeholder="Customer name (required)" data-bind="customer-input" data-st="' + esc(st.id) + '" value="' + esc(finishCustVal) + '" />';
-        html += '<input class="input" type="tel" maxlength="30" placeholder="Phone (optional)" data-bind="phone-input" data-st="' + esc(st.id) + '" value="' + esc(phoneInputs[st.id] || '') + '" />';
+        html += '<input id="finish-cust-' + esc(st.id) + '" class="input" type="text" maxlength="60" enterkeyhint="done" placeholder="Customer name (required)" data-bind="customer-input" data-st="' + esc(st.id) + '" value="' + esc(finishCustVal) + '" />';
+        html += '<input class="input" type="tel" maxlength="30" enterkeyhint="done" placeholder="Phone (optional)" data-bind="phone-input" data-st="' + esc(st.id) + '" value="' + esc(phoneInputs[st.id] || '') + '" />';
         if (cErr) {
           html += '<div class="field-error">' + esc(cErr) + '</div>';
         }
@@ -2012,7 +2038,7 @@
         html += '<div class="chip-row">';
         html += '<button class="btn btn-sm btn-amber" type="button" data-act="do-finish" data-st="' + esc(st.id) + '" data-paid="0">Save receivable</button>';
         html += '<button class="btn btn-sm" type="button" data-act="cancel-unpaid-reg" data-st="' + esc(st.id) + '">Cancel</button>';
-        html += '</div></div>';
+        html += '</div>' + SR_SUBMIT + '</form>';
       }
 
       html += '<div class="chip-row">';
@@ -2274,22 +2300,22 @@
           html += '</div></div>';
         }
 
-        html += '<div class="receivable-pay-box">';
+        html += '<form class="receivable-pay-box" data-enter-act="rec-pay-amount">';
         html += '<div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap;"><strong>Collect receivable</strong><span class="muted-note tabular">Balance due: ' + Core.formatMoney(recDueSheet, cur) + '</span></div>';
         html += '<div class="chip-row">';
-        html += '<input class="input" style="flex:1;min-width:120px;" type="number" step="0.01" min="0.01" inputmode="decimal" placeholder="Partial amount" data-bind="rec-pay-input" data-sid="' + esc(s.id) + '" value="' + esc(payRecInputs[s.id] || '') + '" />';
+        html += '<input class="input" style="flex:1;min-width:120px;" type="number" step="0.01" min="0.01" inputmode="decimal" enterkeyhint="go" placeholder="Partial amount" data-bind="rec-pay-input" data-sid="' + esc(s.id) + '" value="' + esc(payRecInputs[s.id] || '') + '" />';
         html += '<button class="btn btn-sm btn-soft" type="button" data-act="rec-pay-amount" data-sid="' + esc(s.id) + '">Collect part</button>';
         html += '<button class="btn btn-sm btn-primary" type="button" data-act="rec-pay-full" data-sid="' + esc(s.id) + '">Settle full (' + Core.formatMoney(recDueSheet, cur) + ')</button>';
-        html += '</div></div>';
+        html += '</div>' + SR_SUBMIT + '</form>';
       }
 
       if (s.paid && sheetUnpaidMode[s.id]) {
         var sErr = sheetCustomerErrors[s.id] || '';
         var sheetCustVal = sheetCustomerInputs[s.id] !== undefined ? sheetCustomerInputs[s.id] : (s.customerName || '');
-        html += '<div class="unpaid-reg-box' + (sErr ? ' is-error' : '') + '">';
+        html += '<form class="unpaid-reg-box' + (sErr ? ' is-error' : '') + '" data-enter-act="sheet-unpaid-confirm">';
         html += '<div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap;"><strong>Register receivable</strong><span class="muted-note">Customer name required</span></div>';
-        html += '<input id="sheet-cust-' + esc(s.id) + '" class="input" type="text" maxlength="60" placeholder="Customer name (required)" data-bind="sheet-customer-input" data-sid="' + esc(s.id) + '" value="' + esc(sheetCustVal) + '" />';
-        html += '<input class="input" type="tel" maxlength="30" placeholder="Phone (optional)" data-bind="sheet-phone-input" data-sid="' + esc(s.id) + '" value="' + esc(sheetPhoneInputs[s.id] !== undefined ? sheetPhoneInputs[s.id] : (s.customerPhone || '')) + '" />';
+        html += '<input id="sheet-cust-' + esc(s.id) + '" class="input" type="text" maxlength="60" enterkeyhint="done" placeholder="Customer name (required)" data-bind="sheet-customer-input" data-sid="' + esc(s.id) + '" value="' + esc(sheetCustVal) + '" />';
+        html += '<input class="input" type="tel" maxlength="30" enterkeyhint="done" placeholder="Phone (optional)" data-bind="sheet-phone-input" data-sid="' + esc(s.id) + '" value="' + esc(sheetPhoneInputs[s.id] !== undefined ? sheetPhoneInputs[s.id] : (s.customerPhone || '')) + '" />';
         if (sErr) {
           html += '<div class="field-error">' + esc(sErr) + '</div>';
         }
@@ -2297,7 +2323,7 @@
         html += '<div class="chip-row">';
         html += '<button class="btn btn-sm btn-amber" type="button" data-act="sheet-unpaid-confirm" data-sid="' + esc(s.id) + '">Save receivable</button>';
         html += '<button class="btn btn-sm" type="button" data-act="sheet-unpaid-cancel" data-sid="' + esc(s.id) + '">Cancel</button>';
-        html += '</div></div>';
+        html += '</div>' + SR_SUBMIT + '</form>';
       }
 
       html += '<div class="chip-row">';
@@ -2514,11 +2540,11 @@
     var dirCustomers = Core.savedCustomers(stg, state.sessions, '').filter(function (c) { return c.saved; });
     html += '<section class="card plain settings-group"><h3 style="margin:0;">Receivable customers (' + dirCustomers.length + ')</h3>';
     html += '<div class="muted-note">Saved customers appear as one-tap choices when registering a receivable.</div>';
-    html += '<div class="chip-row">';
-    html += '<input class="input" style="flex:1.4;min-width:130px;" type="text" maxlength="60" placeholder="Customer name" data-bind="new-cust-name" value="' + esc(newCustInputs.name) + '" />';
-    html += '<input class="input" style="flex:1;min-width:110px;" type="tel" maxlength="30" placeholder="Phone (optional)" data-bind="new-cust-phone" value="' + esc(newCustInputs.phone) + '" />';
+    html += '<form class="chip-row" data-enter-act="save-customer">';
+    html += '<input class="input" style="flex:1.4;min-width:130px;" type="text" maxlength="60" enterkeyhint="done" placeholder="Customer name" data-bind="new-cust-name" value="' + esc(newCustInputs.name) + '" />';
+    html += '<input class="input" style="flex:1;min-width:110px;" type="tel" maxlength="30" enterkeyhint="done" placeholder="Phone (optional)" data-bind="new-cust-phone" value="' + esc(newCustInputs.phone) + '" />';
     html += '<button class="btn btn-sm btn-primary" type="button" data-act="save-customer">+ Save</button>';
-    html += '</div>';
+    html += SR_SUBMIT + '</form>';
     if (dirCustomers.length === 0) {
       html += '<div class="muted-note">No saved receivable customers yet.</div>';
     } else {
@@ -2601,13 +2627,13 @@
         }
         html += '</div>';
         if (r.timerStatus !== 'idle') {
-          html += '<div class="bubble-row-controls">';
+          html += '<form class="bubble-row-controls" data-benter-act="adj-custom">';
           html += '<button class="btn btn-xs" type="button" data-bact="adj" data-st="' + esc(r.id) + '" data-aid="' + esc(r.actId) + '" data-min="-1">\u22121</button>';
           html += '<button class="btn btn-xs" type="button" data-bact="adj" data-st="' + esc(r.id) + '" data-aid="' + esc(r.actId) + '" data-min="1">+1</button>';
           html += '<button class="btn btn-xs" type="button" data-bact="adj" data-st="' + esc(r.id) + '" data-aid="' + esc(r.actId) + '" data-min="5">+5</button>';
-          html += '<input class="input input-sm" style="width:68px;" type="number" inputmode="numeric" placeholder="min" data-bbind="adj" data-st="' + esc(r.id) + '" value="' + esc(bubbleAdjustInputs[r.id] || '') + '" />';
+          html += '<input class="input input-sm" style="width:68px;" type="number" inputmode="numeric" enterkeyhint="done" placeholder="min" data-bbind="adj" data-st="' + esc(r.id) + '" value="' + esc(bubbleAdjustInputs[r.id] || '') + '" />';
           html += '<button class="btn btn-xs btn-soft" type="button" data-bact="adj-custom" data-st="' + esc(r.id) + '" data-aid="' + esc(r.actId) + '">Apply</button>';
-          html += '</div>';
+          html += SR_SUBMIT + '</form>';
         }
       }
       html += '</div>';
@@ -2721,6 +2747,9 @@
 
     function handleActionClick(el) {
       var act = el.getAttribute('data-act');
+      if (act === 'limit-input' || act === 'rep-date' || act === 'rep-from' || act === 'rep-to' || act === 'web-sound-file' || act === 'import-backup') {
+        return;
+      }
       var stId = el.getAttribute('data-st');
       var aid = el.getAttribute('data-aid');
       var key = el.getAttribute('data-key');
@@ -3471,6 +3500,164 @@
       });
     }
 
+    function saveSettingsField(el) {
+      var setKey = el.getAttribute('data-set');
+      var erpKey = el.getAttribute('data-erp-set');
+      var stSetKey = el.getAttribute('data-st-set');
+      var actSetKey = el.getAttribute('data-act-set');
+      if (!setKey && !erpKey && !stSetKey && !actSetKey) return false;
+
+      enqueue(async function () {
+        if (setKey) {
+          if (setKey === 'sound' || setKey === 'autoStart' || setKey === 'floatingBubble') {
+            state.settings[setKey] = !!el.checked;
+            if (setKey === 'floatingBubble' && el.checked) {
+              var plg = getPlugins();
+              if (plg.FloatingBubble) {
+                var p = await plg.FloatingBubble.hasPermission();
+                if (!p || !p.granted) await plg.FloatingBubble.requestPermission();
+              }
+            }
+          } else if (setKey === 'interval') {
+            var iv = Math.round(Number(el.value));
+            if (!Number.isFinite(iv) || iv < 1) throw new RangeError('Interval must be at least 1 minute');
+            state.settings.interval = iv;
+          } else if (setKey === 'extraAmounts') {
+            var arr = el.value.split(',').map(function (x) { return Core.round2(Number(x.trim())); }).filter(function (n) { return Number.isFinite(n) && n > 0; }).slice(0, 8);
+            if (arr.length === 0) throw new RangeError('Enter at least one positive number');
+            state.settings.extraAmounts = arr;
+          } else {
+            var v = el.value.trim();
+            if (!v) throw new Error('Value cannot be empty');
+            state.settings[setKey] = v;
+          }
+        } else if (erpKey) {
+          if (erpKey === 'enabled' || erpKey === 'auto') {
+            state.settings.erp[erpKey] = !!el.checked;
+          } else {
+            state.settings.erp[erpKey] = el.value.trim();
+          }
+        } else if (stSetKey) {
+          var sidx = Number(el.getAttribute('data-sidx'));
+          var st = state.settings.stations[sidx];
+          if (stSetKey === 'loserPays') st.loserPays = !!el.checked;
+          else if (stSetKey === 'name') st.name = el.value.trim() || st.id;
+        } else if (actSetKey) {
+          var sidx2 = Number(el.getAttribute('data-sidx'));
+          var aidx2 = Number(el.getAttribute('data-aidx'));
+          var aObj = state.settings.stations[sidx2].activities[aidx2];
+          if (actSetKey === 'name') aObj.name = el.value.trim() || aObj.id;
+          else {
+            var pv = Core.round2(Number(el.value));
+            if (!Number.isFinite(pv) || pv < 0) throw new RangeError('Price must be 0 or more');
+            aObj[actSetKey] = pv;
+          }
+        }
+
+        state.settings = Core.mergeSettings(state.settings);
+        await DB.putSettings(state.settings);
+        updateHeaderPills();
+        if (setKey === 'floatingBubble') await syncBubble();
+        if (setKey === 'extraAmounts' || erpKey === 'enabled') render();
+        toast('Settings saved');
+      });
+      return true;
+    }
+
+    function syncFormBoundInputs(form) {
+      if (!form) return;
+      var bound = form.querySelectorAll('[data-bind]');
+      for (var i = 0; i < bound.length; i++) {
+        handleBoundInput(bound[i]);
+      }
+    }
+
+    function triggerEnterForm(form) {
+      if (!form || !form.getAttribute) return false;
+      var actName = form.getAttribute('data-enter-act');
+      if (!actName) return false;
+      syncFormBoundInputs(form);
+      if (actName === 'limit-input') {
+        var limInp = form.querySelector('[data-act="limit-input"]');
+        if (limInp) {
+          limInp.setAttribute('data-enter-saved', limInp.value);
+          handleLimitChange(limInp);
+          limInp.blur();
+          return true;
+        }
+        return false;
+      }
+      var btn = form.querySelector('[data-act="' + actName + '"]');
+      if (btn && !btn.disabled) {
+        handleActionClick(btn);
+        return true;
+      }
+      return false;
+    }
+
+    function handleEnterInTarget(target, e) {
+      if (!target) return false;
+      if (target.closest && target.closest('button, a, summary')) return false;
+
+      var correctForm = target.closest ? target.closest('#correctForm') : null;
+      if (correctForm) {
+        e.preventDefault();
+        if (typeof correctForm.requestSubmit === 'function') correctForm.requestSubmit();
+        else correctForm.dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+        return true;
+      }
+
+      var enterForm = target.closest ? target.closest('form[data-enter-act]') : null;
+      if (enterForm) {
+        e.preventDefault();
+        triggerEnterForm(enterForm);
+        return true;
+      }
+
+      var actAttr = target.getAttribute ? target.getAttribute('data-act') : '';
+      if (actAttr === 'rep-date') { e.preventDefault(); reportDate = target.value; render(); return true; }
+      if (actAttr === 'rep-from') { e.preventDefault(); reportFrom = target.value; render(); return true; }
+      if (actAttr === 'rep-to') { e.preventDefault(); reportTo = target.value; render(); return true; }
+      if (actAttr === 'limit-input') {
+        e.preventDefault();
+        target.setAttribute('data-enter-saved', target.value);
+        handleLimitChange(target);
+        target.blur();
+        return true;
+      }
+
+      if (target.getAttribute && (target.hasAttribute('data-set') || target.hasAttribute('data-erp-set') || target.hasAttribute('data-st-set') || target.hasAttribute('data-act-set'))) {
+        e.preventDefault();
+        target.setAttribute('data-enter-saved', target.value);
+        saveSettingsField(target);
+        target.blur();
+        return true;
+      }
+
+      return false;
+    }
+
+    function findSheetPrimaryEnterButton(sheetEl) {
+      if (!sheetEl || !activeStationSheet) return null;
+      var t = activeStationSheet.type;
+      if (t === 'finish') {
+        if (finishUnpaidOpen[activeStationSheet.stId]) {
+          return sheetEl.querySelector('[data-act="do-finish"][data-paid="0"]');
+        }
+        return sheetEl.querySelector('[data-act="do-finish"][data-paid="1"]');
+      }
+      if (t === 'switch') {
+        return sheetEl.querySelector('.btn-primary[data-act="do-switch"]');
+      }
+      if (t === 'timed') {
+        return sheetEl.querySelector('[data-act="t-start"], [data-act="t-pause"], [data-act="t-resume"]');
+      }
+      if (t === 'ios-install') {
+        return sheetEl.querySelector('[data-act="close-sheet"]');
+      }
+      return null;
+    }
+
     // Main view clicks
     document.getElementById('view').addEventListener('click', function (e) {
       var el = e.target.closest('[data-act]');
@@ -3484,14 +3671,18 @@
     });
 
     document.getElementById('view').addEventListener('keydown', function (e) {
-      if (e.key !== 'Enter') return;
-      var bind = e.target && e.target.getAttribute ? e.target.getAttribute('data-bind') : '';
-      if (bind === 'new-cust-name' || bind === 'new-cust-phone') {
-        e.preventDefault();
-        var sec = e.target.closest('.settings-group');
-        var saveBtn = sec ? sec.querySelector('[data-act="save-customer"]') : null;
-        if (saveBtn) handleActionClick(saveBtn);
+      if (!isEnterKey(e)) return;
+      if (handleEnterInTarget(e.target, e)) {
+        e.stopPropagation();
       }
+    });
+
+    document.getElementById('view').addEventListener('submit', function (e) {
+      var form = e.target;
+      if (!form || !form.getAttribute || !form.hasAttribute('data-enter-act')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      triggerEnterForm(form);
     });
 
     document.getElementById('view').addEventListener('change', function (e) {
@@ -3503,6 +3694,12 @@
       if (act === 'rep-to') { reportTo = el.value; render(); return; }
 
       if (act === 'limit-input') {
+        var savedLim = el.getAttribute('data-enter-saved');
+        if (savedLim !== null && savedLim === el.value) {
+          el.removeAttribute('data-enter-saved');
+          return;
+        }
+        el.removeAttribute('data-enter-saved');
         handleLimitChange(el);
         return;
       }
@@ -3545,68 +3742,13 @@
         return;
       }
 
-      // Settings fields (save immediately on change)
-      var setKey = el.getAttribute('data-set');
-      var erpKey = el.getAttribute('data-erp-set');
-      var stSetKey = el.getAttribute('data-st-set');
-      var actSetKey = el.getAttribute('data-act-set');
-
-      if (setKey || erpKey || stSetKey || actSetKey) {
-        enqueue(async function () {
-          if (setKey) {
-            if (setKey === 'sound' || setKey === 'autoStart' || setKey === 'floatingBubble') {
-              state.settings[setKey] = !!el.checked;
-              if (setKey === 'floatingBubble' && el.checked) {
-                var plg = getPlugins();
-                if (plg.FloatingBubble) {
-                  var p = await plg.FloatingBubble.hasPermission();
-                  if (!p || !p.granted) await plg.FloatingBubble.requestPermission();
-                }
-              }
-            } else if (setKey === 'interval') {
-              var iv = Math.round(Number(el.value));
-              if (!Number.isFinite(iv) || iv < 1) throw new RangeError('Interval must be at least 1 minute');
-              state.settings.interval = iv;
-            } else if (setKey === 'extraAmounts') {
-              var arr = el.value.split(',').map(function (x) { return Core.round2(Number(x.trim())); }).filter(function (n) { return Number.isFinite(n) && n > 0; }).slice(0, 8);
-              if (arr.length === 0) throw new RangeError('Enter at least one positive number');
-              state.settings.extraAmounts = arr;
-            } else {
-              var v = el.value.trim();
-              if (!v) throw new Error('Value cannot be empty');
-              state.settings[setKey] = v;
-            }
-          } else if (erpKey) {
-            if (erpKey === 'enabled' || erpKey === 'auto') {
-              state.settings.erp[erpKey] = !!el.checked;
-            } else {
-              state.settings.erp[erpKey] = el.value.trim();
-            }
-          } else if (stSetKey) {
-            var sidx = Number(el.getAttribute('data-sidx'));
-            var st = state.settings.stations[sidx];
-            if (stSetKey === 'loserPays') st.loserPays = !!el.checked;
-            else if (stSetKey === 'name') st.name = el.value.trim() || st.id;
-          } else if (actSetKey) {
-            var sidx2 = Number(el.getAttribute('data-sidx'));
-            var aidx2 = Number(el.getAttribute('data-aidx'));
-            var aObj = state.settings.stations[sidx2].activities[aidx2];
-            if (actSetKey === 'name') aObj.name = el.value.trim() || aObj.id;
-            else {
-              var pv = Core.round2(Number(el.value));
-              if (!Number.isFinite(pv) || pv < 0) throw new RangeError('Price must be 0 or more');
-              aObj[actSetKey] = pv;
-            }
-          }
-
-          state.settings = Core.mergeSettings(state.settings);
-          await DB.putSettings(state.settings);
-          updateHeaderPills();
-          if (setKey === 'floatingBubble') await syncBubble();
-          if (setKey === 'extraAmounts' || erpKey === 'enabled') render();
-          toast('Settings saved');
-        });
+      var savedSet = el.getAttribute('data-enter-saved');
+      if (savedSet !== null && savedSet === el.value) {
+        el.removeAttribute('data-enter-saved');
+        return;
       }
+      el.removeAttribute('data-enter-saved');
+      saveSettingsField(el);
     });
 
     // Sheet events
@@ -3633,28 +3775,32 @@
     });
 
     document.getElementById('sheetBackdrop').addEventListener('keydown', function (e) {
-      if (e.key !== 'Enter') return;
-      var bind = e.target && e.target.getAttribute ? e.target.getAttribute('data-bind') : '';
-      if (bind === 'customer-input' || bind === 'phone-input' || bind === 'sheet-customer-input' || bind === 'sheet-phone-input') {
-        e.preventDefault();
-        var box = e.target.closest('.unpaid-reg-box');
-        var submitBtn = box ? box.querySelector('[data-act="do-finish"], [data-act="sheet-unpaid-confirm"]') : null;
-        if (submitBtn) handleActionClick(submitBtn);
-      } else if (bind === 'rec-pay-input') {
-        e.preventDefault();
-        var rBox = e.target.closest('.receivable-pay-box');
-        var rBtn = rBox ? rBox.querySelector('[data-act="rec-pay-amount"]') : null;
-        if (rBtn) handleActionClick(rBtn);
+      if (!isEnterKey(e)) return;
+      if (handleEnterInTarget(e.target, e)) {
+        e.stopPropagation();
       }
     });
 
     document.getElementById('sheetBackdrop').addEventListener('change', function (e) {
-      if (e.target.getAttribute('data-act') === 'limit-input') {
-        handleLimitChange(e.target);
+      var el = e.target;
+      if (el.getAttribute('data-act') === 'limit-input') {
+        var savedLim = el.getAttribute('data-enter-saved');
+        if (savedLim !== null && savedLim === el.value) {
+          el.removeAttribute('data-enter-saved');
+          return;
+        }
+        el.removeAttribute('data-enter-saved');
+        handleLimitChange(el);
       }
     });
 
     document.getElementById('sheetBackdrop').addEventListener('submit', function (e) {
+      if (e.target && e.target.getAttribute && e.target.hasAttribute('data-enter-act')) {
+        e.preventDefault();
+        e.stopPropagation();
+        triggerEnterForm(e.target);
+        return;
+      }
       if (e.target.id !== 'correctForm') return;
       e.preventDefault();
       var form = e.target;
@@ -3758,10 +3904,51 @@
         bubbleAdjustInputs[el.getAttribute('data-st')] = el.value;
       }
     });
+    bWrap.addEventListener('keydown', function (e) {
+      if (!isEnterKey(e)) return;
+      var el = e.target;
+      if (el && el.getAttribute && el.getAttribute('data-bbind') === 'adj') {
+        e.preventDefault();
+        e.stopPropagation();
+        bubbleAdjustInputs[el.getAttribute('data-st')] = el.value;
+        var form = el.closest('form');
+        var btn = form ? form.querySelector('[data-bact="adj-custom"]') : null;
+        if (btn) handleBubblePanelAction(btn);
+      }
+    });
+    bWrap.addEventListener('submit', function (e) {
+      var form = e.target;
+      if (!form || !form.getAttribute || form.getAttribute('data-benter-act') !== 'adj-custom') return;
+      e.preventDefault();
+      e.stopPropagation();
+      var inp = form.querySelector('[data-bbind="adj"]');
+      if (inp) bubbleAdjustInputs[inp.getAttribute('data-st')] = inp.value;
+      var btn = form.querySelector('[data-bact="adj-custom"]');
+      if (btn) handleBubblePanelAction(btn);
+    });
     bWrap.addEventListener('click', function (e) {
       var el = e.target.closest('[data-bact]');
       if (!el) return;
       handleBubblePanelAction(el);
+    });
+
+    // Global Enter on open modal sheets (when no button/input is manually focused) + Escape to close
+    document.addEventListener('keydown', function (e) {
+      var backdrop = document.getElementById('sheetBackdrop');
+      if (!backdrop || backdrop.classList.contains('hidden')) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        var closeBtn = backdrop.querySelector('[data-act="close-sheet"]');
+        if (closeBtn) handleActionClick(closeBtn);
+        return;
+      }
+      if (!isEnterKey(e)) return;
+      if (e.target && e.target.closest && e.target.closest('input, textarea, select, button, a, summary')) return;
+      var primaryBtn = findSheetPrimaryEnterButton(document.getElementById('sheet'));
+      if (primaryBtn && !primaryBtn.disabled) {
+        e.preventDefault();
+        handleActionClick(primaryBtn);
+      }
     });
 
     // Visibility & online/offline

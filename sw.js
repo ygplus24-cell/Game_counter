@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pz-game-counter-v33';
+const CACHE_NAME = 'pz-game-counter-v34';
 const ASSETS = [
   './',
   './index.html',
