@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pz-game-counter-v35';
+const CACHE_NAME = 'pz-game-counter-v36';
 const ASSETS = [
   './',
   './index.html',
@@ -41,6 +41,7 @@ function closeNotificationsByTag(tag) {
   return self.registration.getNotifications(tag ? { tag } : undefined)
     .then((list) => {
       for (let i = 0; i < list.length; i++) {
+        if (!tag && list[i].tag === 'pz-ongoing-timer') continue;
         list[i].close();
       }
     })
@@ -59,7 +60,7 @@ function showAlarmNotification(alert) {
     tag: 'pz-alarm-' + key,
     renotify: true,
     requireInteraction: true,
-    vibrate: [400, 150, 400, 150, 400],
+    vibrate: [500, 150, 500, 150, 500],
     data: {
       key,
       sessionId: alert.sessionId || '',
@@ -74,19 +75,47 @@ function showAlarmNotification(alert) {
     .catch(() => {});
 }
 
+function showOngoingNotification(payload) {
+  if (!self.registration || !self.registration.showNotification) return Promise.resolve();
+  const title = (payload && payload.title) || 'PlusZone Timer running';
+  const body = (payload && payload.body) || 'Counting in background';
+  return self.registration.showNotification(title, {
+    body,
+    icon: './icon-192.png',
+    badge: './icon-192.png',
+    tag: 'pz-ongoing-timer',
+    silent: true,
+    renotify: false,
+    requireInteraction: true,
+    data: { key: 'pz-ongoing-timer', ongoing: true }
+  }).catch(() => {});
+}
+
+function clearOngoingNotification() {
+  if (!self.registration || !self.registration.getNotifications) return Promise.resolve();
+  return self.registration.getNotifications({ tag: 'pz-ongoing-timer' })
+    .then((list) => {
+      for (let i = 0; i < list.length; i++) {
+        list[i].close();
+      }
+    })
+    .catch(() => {});
+}
+
 function scheduleAlertEntry(alert) {
   if (!alert || !alert.key || typeof alert.fireAt !== 'number') return;
   clearAlertTimers(alert.key);
 
   const timers = [];
   const firstDelay = Math.max(0, alert.fireAt - Date.now());
-  const maxRepeats = alert.noRepeat ? 1 : 10;
+  const offsets = alert.noRepeat ? [0] : [0, 15000, 30000, 60000, 120000, 180000, 240000, 300000, 420000, 540000];
 
-  for (let idx = 0; idx < maxRepeats; idx++) {
-    const delay = firstDelay + idx * 60000;
+  for (let idx = 0; idx < offsets.length; idx++) {
+    const delay = firstDelay + offsets[idx];
+    const minGap = idx === 0 ? 10000 : 12000;
     const tid = setTimeout(() => {
       const prevShown = lastShownAt.get(alert.key) || 0;
-      if (Date.now() - prevShown >= 20000) {
+      if (Date.now() - prevShown >= minGap) {
         showAlarmNotification(alert);
       }
     }, delay);
@@ -138,6 +167,10 @@ self.addEventListener('message', (event) => {
   } else if (data.type === 'CANCEL_ALL_ALERTS') {
     clearAllAlertTimers();
     event.waitUntil(closeNotificationsByTag(''));
+  } else if (data.type === 'SHOW_ONGOING') {
+    event.waitUntil(showOngoingNotification(data));
+  } else if (data.type === 'CLEAR_ONGOING') {
+    event.waitUntil(clearOngoingNotification());
   }
 });
 

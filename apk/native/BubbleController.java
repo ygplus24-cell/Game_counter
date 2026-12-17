@@ -177,6 +177,24 @@ public class BubbleController {
         restartAlarmMonitor();
     }
 
+    public void markStationAlarm(String stationId) {
+        if (stationId == null || stationId.isEmpty()) return;
+        try {
+            for (int i = 0; i < stations.length(); i++) {
+                JSONObject st = stations.optJSONObject(i);
+                if (st != null && stationId.equals(st.optString("id"))) {
+                    st.put("alarm", true);
+                    st.put("stationAlertRemainMs", 0);
+                }
+            }
+        } catch (Exception ignored) {}
+        if (shown) {
+            refreshFab();
+            if (panelOpen) rebuildPanelContent();
+            restartAlarmMonitor();
+        }
+    }
+
     public void hide() {
         handler.removeCallbacks(alarmMonitorRunnable);
         stopFallbackRingtone();

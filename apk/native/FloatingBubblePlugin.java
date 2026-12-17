@@ -7,6 +7,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.provider.Settings;
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
@@ -24,23 +25,29 @@ public class FloatingBubblePlugin extends Plugin {
     private static final String PREFS = "pz_bubble_prefs";
     private static final String KEY_PENDING = "pending_actions";
     private static final String KEY_ENABLED = "bubble_enabled";
+    private static final String KEY_TIMERS = "has_active_timers";
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private volatile boolean bubbleEnabled = true;
+    private volatile boolean hasActiveTimers = false;
 
     @Override
     public void load() {
         activeInstance = this;
         SharedPreferences sp = getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         bubbleEnabled = sp.getBoolean(KEY_ENABLED, true);
+        hasActiveTimers = sp.getBoolean(KEY_TIMERS, false);
     }
 
     @Override
     protected void handleOnPause() {
         super.handleOnPause();
-        if (bubbleEnabled && (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(getContext()))) {
+        boolean canOverlay = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(getContext());
+        if (hasActiveTimers || (bubbleEnabled && canOverlay)) {
             mainHandler.post(() -> {
-                BubbleController.getInstance(getContext()).showLast();
-                FloatingBubbleService.start(getContext(), null);
+                if (bubbleEnabled && canOverlay) {
+                    BubbleController.getInstance(getContext()).showLast();
+                }
+                FloatingBubbleService.startMonitor(getContext(), null, bubbleEnabled && canOverlay);
             });
         }
     }
@@ -49,12 +56,18 @@ public class FloatingBubblePlugin extends Plugin {
     protected void handleOnResume() {
         super.handleOnResume();
         mainHandler.post(() -> {
-            FloatingBubbleService.stop(getContext());
             BubbleController.getInstance(getContext()).hide();
+            if (!FloatingBubbleService.isAlarmRinging()) {
+                FloatingBubbleService.stop(getContext());
+            }
         });
     }
 
     public static void dispatchAction(Context ctx, String type, String stationId, String actId, Object value) {
+        if ("stop".equals(type)) {
+            FloatingBubbleService.stopAlarm(ctx);
+        }
+
         JSONObject obj = new JSONObject();
         try {
             obj.put("type", type);
@@ -87,9 +100,11 @@ public class FloatingBubblePlugin extends Plugin {
             sp.edit().putString(KEY_PENDING, arr.toString()).apply();
         } catch (JSONException ignored) {}
 
-        Intent launch = new Intent(ctx, MainActivity.class);
-        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
-        ctx.startActivity(launch);
+        if (!"stop".equals(type)) {
+            Intent launch = new Intent(ctx, MainActivity.class);
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+            ctx.startActivity(launch);
+        }
     }
 
     @PluginMethod
@@ -112,6 +127,59 @@ public class FloatingBubblePlugin extends Plugin {
     }
 
     @PluginMethod
+    public void requestBatteryExemption(PluginCall call) {
+        JSObject ret = new JSObject();
+        boolean ignored = true;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            PowerManager pm = (PowerManager) getContext().getSystemService(Context.POWER_SERVICE);
+            String pkg = getContext().getPackageName();
+            ignored = pm != null && pm.isIgnoringBatteryOptimizations(pkg);
+            if (!ignored) {
+                try {
+                    Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                            Uri.parse("package:" + pkg));
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    getContext().startActivity(intent);
+                } catch (Exception ignoredEx) {}
+            }
+        }
+        ret.put("ignored", ignored);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void syncBackgroundAlarms(PluginCall call) {
+        boolean timers = Boolean.TRUE.equals(call.getBoolean("hasActiveTimers", false));
+        boolean bEnabled = Boolean.TRUE.equals(call.getBoolean("bubbleEnabled", true));
+        boolean soundOn = Boolean.TRUE.equals(call.getBoolean("soundOn", true));
+        String alertSoundUri = call.getString("alertSoundUri", "");
+        String alertsJson = call.getString("alertsJson", "[]");
+        String snapshotJson = call.getString("snapshotJson", "[]");
+
+        hasActiveTimers = timers;
+        bubbleEnabled = bEnabled;
+
+        getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_TIMERS, timers)
+                .putBoolean(KEY_ENABLED, bEnabled)
+                .apply();
+
+        AlarmScheduler.sync(getContext(), alertsJson, alertSoundUri, soundOn);
+
+        mainHandler.post(() -> {
+            BubbleController.getInstance(getContext()).setSnapshot(snapshotJson);
+            call.resolve();
+        });
+    }
+
+    @PluginMethod
+    public void stopAlarmSound(PluginCall call) {
+        FloatingBubbleService.stopAlarm(getContext());
+        call.resolve();
+    }
+
+    @PluginMethod
     public void setConfig(PluginCall call) {
         boolean enabled = call.getBoolean("enabled", true);
         String data = call.getString("data", "[]");
@@ -120,8 +188,10 @@ public class FloatingBubblePlugin extends Plugin {
                 .edit().putBoolean(KEY_ENABLED, enabled).apply();
         mainHandler.post(() -> {
             BubbleController.getInstance(getContext()).setSnapshot(data);
-            if (!enabled) {
+            if (!enabled && !hasActiveTimers) {
                 FloatingBubbleService.stop(getContext());
+                BubbleController.getInstance(getContext()).hide();
+            } else if (!enabled) {
                 BubbleController.getInstance(getContext()).hide();
             }
             call.resolve();
@@ -136,7 +206,7 @@ public class FloatingBubblePlugin extends Plugin {
                 .edit().putBoolean(KEY_ENABLED, true).apply();
         mainHandler.post(() -> {
             BubbleController.getInstance(getContext()).show(data);
-            FloatingBubbleService.start(getContext(), data);
+            FloatingBubbleService.startMonitor(getContext(), data, true);
             call.resolve();
         });
     }
@@ -144,7 +214,9 @@ public class FloatingBubblePlugin extends Plugin {
     @PluginMethod
     public void hide(PluginCall call) {
         mainHandler.post(() -> {
-            FloatingBubbleService.stop(getContext());
+            if (!hasActiveTimers) {
+                FloatingBubbleService.stop(getContext());
+            }
             BubbleController.getInstance(getContext()).hide();
             call.resolve();
         });

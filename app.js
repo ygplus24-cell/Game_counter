@@ -58,6 +58,8 @@
   var bgChecking = false;
   var pendingTestAlert = null; // { key, title, body, fireAt }
   var testWebTimer = null;
+  var alarmLoopTimer = null;
+  var alarmLoopTestUntil = 0;
   var audioUnlocked = false;
   var lastNativeNotifGranted = true;
   var audioCtx = null;
@@ -68,6 +70,9 @@
   var bubbleActIdx = {};     // stationId -> activity index
   var bubbleAdjustInputs = {}; // stationId -> string
   var pipWindow = null;
+  var videoPipVideo = null;
+  var videoPipCanvas = null;
+  var videoPipStream = null;
 
   // PWA / ERP runtime state
   var deferredInstallPrompt = null;
@@ -328,6 +333,14 @@
     silencedAlarms[k] = true;
     cancelNativeLineAlerts(sessionId, itemKey);
     postSwMessage({ type: 'CANCEL_ALERT', key: k });
+    if (listUnsilencedAlarms(Date.now()).length === 0) {
+      var plg = getPlugins();
+      if (plg.FloatingBubble && typeof plg.FloatingBubble.stopAlarmSound === 'function') {
+        try { plg.FloatingBubble.stopAlarmSound(); } catch (e) {}
+      }
+    }
+    ensureAlarmAudioLoop();
+    updateAlarmBanner(Date.now());
     ensureBgAlertRunner();
   }
 
@@ -339,6 +352,107 @@
     for (var i = 0; i < items.length; i++) {
       stopAlarmFor(s.id, items[i].key);
     }
+  }
+
+  function listUnsilencedAlarms(now) {
+    var list = [];
+    if (!state || !state.sessions) return list;
+    for (var i = 0; i < state.sessions.length; i++) {
+      var s = state.sessions[i];
+      if (s.status !== 'active') continue;
+      var keys = Object.keys(s.items || {});
+      for (var j = 0; j < keys.length; j++) {
+        var it = s.items[keys[j]];
+        if (!it || !it.timer || !it.timer.running || !Core.timeUp(it, now)) continue;
+        var k = alarmKey(s.id, it.key);
+        if (silencedAlarms[k]) continue;
+        var ams = Core.alertMs(it);
+        list.push({
+          sessionId: s.id,
+          itemKey: it.key,
+          stationId: it.stationId,
+          label: (it.stationName || s.stationId) + ' \u00b7 ' + (it.name || ''),
+          overMs: ams > 0 ? Math.max(0, Core.itemMs(it, now) - ams) : 0
+        });
+      }
+    }
+    return list;
+  }
+
+  function anyUnsilencedAlarm(now) {
+    if (alarmLoopTestUntil > now) return true;
+    return listUnsilencedAlarms(now).length > 0;
+  }
+
+  function stopAllAlarms() {
+    var now = Date.now();
+    alarmLoopTestUntil = 0;
+    pendingTestAlert = null;
+    if (testWebTimer) {
+      clearTimeout(testWebTimer);
+      testWebTimer = null;
+    }
+    var list = listUnsilencedAlarms(now);
+    for (var i = 0; i < list.length; i++) {
+      stopAlarmFor(list[i].sessionId, list[i].itemKey);
+    }
+    postSwMessage({ type: 'CANCEL_ALERT', key: 'test-5s' });
+    stopAlarmAudioLoop();
+    updateAlarmBanner(now);
+    var plg = getPlugins();
+    if (plg.FloatingBubble && typeof plg.FloatingBubble.stopAlarmSound === 'function') {
+      try { plg.FloatingBubble.stopAlarmSound(); } catch (e) {}
+    }
+  }
+
+  function stopAlarmAudioLoop() {
+    if (alarmLoopTimer) {
+      clearInterval(alarmLoopTimer);
+      alarmLoopTimer = null;
+    }
+  }
+
+  function ensureAlarmAudioLoop() {
+    var now = Date.now();
+    var active = !isNative() && state && state.settings && state.settings.sound && anyUnsilencedAlarm(now);
+    if (!active) {
+      stopAlarmAudioLoop();
+      return;
+    }
+    if (!alarmLoopTimer) {
+      alarmLoopTimer = setInterval(function () {
+        var cur = Date.now();
+        if (isNative() || !state || !state.settings || !state.settings.sound || !anyUnsilencedAlarm(cur)) {
+          stopAlarmAudioLoop();
+          return;
+        }
+        playAlertSound();
+        if (navigator.vibrate) {
+          try { navigator.vibrate([350, 150, 350]); } catch (e) {}
+        }
+      }, 3200);
+    }
+  }
+
+  function updateAlarmBanner(now) {
+    var banner = document.getElementById('alarmBanner');
+    if (!banner) return;
+    var activeList = listUnsilencedAlarms(now);
+    var hasTest = alarmLoopTestUntil > now;
+    if (activeList.length === 0 && !hasTest) {
+      banner.classList.add('hidden');
+      banner.innerHTML = '';
+      return;
+    }
+    var msg;
+    if (activeList.length > 0) {
+      msg = 'TIME\'S UP \u00b7 ' + activeList.map(function (a) { return a.label; }).join(', ');
+    } else {
+      msg = 'TEST ALARM RINGING';
+    }
+    banner.innerHTML = '<span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(msg) + '</span>' +
+      '<button class="btn-stop-banner" type="button" data-act="stop-all-alarms">Stop alarm</button>';
+    banner.classList.remove('hidden');
   }
 
   function clearSilence(sessionId, itemKey) {
@@ -496,6 +610,8 @@
       ensureBgAlertRunner();
     }
 
+    ensureAlarmAudioLoop();
+    updateAlarmBanner(now);
     updateWakeLock(now);
   }
 
@@ -691,12 +807,96 @@
     }
 
     await postSwMessage({ type: 'SYNC_ALERTS', alerts: alerts });
+
+    // Ongoing status-bar notification while timers are running in background (like ride/driver apps)
+    var ongoingLines = [];
+    var minRemain = null;
+    for (var oi = 0; oi < state.sessions.length; oi++) {
+      var os = state.sessions[oi];
+      if (os.status !== 'active') continue;
+      var oKeys = Object.keys(os.items || {});
+      for (var oj = 0; oj < oKeys.length; oj++) {
+        var oit = os.items[oKeys[oj]];
+        if (!oit || !oit.timer || !oit.timer.running) continue;
+        var oAms = Core.alertMs(oit);
+        var oMs = Core.itemMs(oit, now);
+        if (oAms > 0 && oMs < oAms) {
+          var remMs = oAms - oMs;
+          if (minRemain === null || remMs < minRemain) minRemain = remMs;
+          ongoingLines.push((oit.stationName || os.stationId) + ': ' + Core.formatClock(remMs) + ' left');
+        } else {
+          ongoingLines.push((oit.stationName || os.stationId) + ': ' + Core.formatClock(oMs));
+        }
+      }
+    }
+
+    if (document.visibilityState !== 'visible' && ongoingLines.length > 0 && listUnsilencedAlarms(now).length === 0) {
+      await postSwMessage({
+        type: 'SHOW_ONGOING',
+        title: 'PlusZone \u00b7 ' + ongoingLines.length + ' timer' + (ongoingLines.length > 1 ? 's' : '') + ' running',
+        body: ongoingLines.slice(0, 3).join(' \u00b7 ')
+      });
+    } else {
+      await postSwMessage({ type: 'CLEAR_ONGOING' });
+    }
+  }
+
+  function buildNativeAlarmList(now) {
+    var out = [];
+    for (var i = 0; i < state.sessions.length; i++) {
+      var s = state.sessions[i];
+      if (s.status !== 'active') continue;
+      var keys = Object.keys(s.items || {});
+      for (var j = 0; j < keys.length; j++) {
+        var it = s.items[keys[j]];
+        var ams = Core.alertMs(it);
+        if (!it.timer || !it.timer.running || ams <= 0) continue;
+        var rk = alarmKey(s.id, it.key);
+        if (silencedAlarms[rk]) continue;
+        var elapsed = Core.itemMs(it, now);
+        var fireAt = now + Math.max(500, ams - elapsed);
+        if (!it.alerted) {
+          out.push({
+            id: stableHash(s.id + '|' + it.key + '|fg'),
+            key: rk,
+            sessionId: s.id,
+            itemKey: it.key,
+            stationId: it.stationId,
+            actId: it.activityId || '',
+            title: it.stationName + ' \u00b7 ' + it.name,
+            body: Core.formatMinutesText(Core.alertMin(it)) + ' is up',
+            triggerAt: fireAt
+          });
+        }
+      }
+    }
+    return out;
+  }
+
+  async function syncNativeBackgroundService(now) {
+    var plugins = getPlugins();
+    if (!plugins.FloatingBubble || typeof plugins.FloatingBubble.syncBackgroundAlarms !== 'function') return;
+    try {
+      var nativeAlerts = buildNativeAlarmList(now);
+      var running = anyTimerRunning();
+      var snapJson = JSON.stringify(buildBubbleSnapshot(now));
+      await plugins.FloatingBubble.syncBackgroundAlarms({
+        hasActiveTimers: running,
+        bubbleEnabled: !!(state && state.settings && state.settings.floatingBubble),
+        soundOn: !!(state && state.settings && state.settings.sound),
+        alertSoundUri: (state && state.settings && state.settings.alertSound && state.settings.alertSound.uri) || '',
+        alertsJson: JSON.stringify(nativeAlerts),
+        snapshotJson: snapJson
+      });
+    } catch (e) {}
   }
 
   async function syncAllAlerts(allowPrompt) {
     await syncNativeAlerts(allowPrompt);
+    await syncNativeBackgroundService(Date.now());
     await syncWebAlerts();
     ensureBgAlertRunner();
+    ensureAlarmAudioLoop();
   }
 
   // ---- Native Notifications & Ringtone ----
@@ -894,8 +1094,157 @@
       typeof window.documentPictureInPicture.requestWindow === 'function';
   }
 
+  function supportsVideoPip() {
+    try {
+      return typeof document !== 'undefined' &&
+        !!document.pictureInPictureEnabled &&
+        typeof HTMLCanvasElement !== 'undefined' &&
+        typeof HTMLCanvasElement.prototype.captureStream === 'function' &&
+        typeof HTMLVideoElement !== 'undefined' &&
+        typeof HTMLVideoElement.prototype.requestPictureInPicture === 'function';
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function isVideoPipOpen() {
+    return !!(videoPipVideo && document.pictureInPictureElement === videoPipVideo);
+  }
+
   function isPipOpen() {
-    return !!(pipWindow && !pipWindow.closed);
+    return !!(pipWindow && !pipWindow.closed) || isVideoPipOpen();
+  }
+
+  function drawVideoPipFrame(now) {
+    if (!videoPipCanvas) return;
+    var ctx = videoPipCanvas.getContext('2d');
+    if (!ctx) return;
+    var W = videoPipCanvas.width;
+    var H = videoPipCanvas.height;
+
+    var alarms = listUnsilencedAlarms(now);
+    var isAlarm = alarms.length > 0 || alarmLoopTestUntil > now;
+    var blink = isAlarm && (Math.floor(now / 500) % 2 === 0);
+
+    // Card background
+    ctx.fillStyle = isAlarm ? (blink ? '#7f1d1d' : '#a32019') : '#16241c';
+    ctx.fillRect(0, 0, W, H);
+
+    // Header strip
+    ctx.fillStyle = isAlarm ? '#d9433b' : '#2e9e5b';
+    ctx.fillRect(0, 0, W, 54);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 24px system-ui, -apple-system, sans-serif';
+    ctx.fillText(isAlarm ? 'TIME\'S UP!' : 'PlusZone Live Timer', 18, 36);
+
+    // Active timers rows
+    var rows = [];
+    for (var i = 0; i < state.settings.stations.length; i++) {
+      var st = state.settings.stations[i];
+      var s = Core.activeSessionFor(state, st.id);
+      if (!s || !s.items) continue;
+      var keys = Object.keys(s.items);
+      for (var j = 0; j < keys.length; j++) {
+        var it = s.items[keys[j]];
+        if (!it || !it.timer || (!it.timer.running && !it.timer.started)) continue;
+        var ms = Core.itemMs(it, now);
+        var ams = Core.alertMs(it);
+        var up = Core.timeUp(it, now);
+        rows.push({
+          title: st.name + ' · ' + (it.name || ''),
+          clock: Core.formatClock(ms),
+          right: ams > 0
+            ? (up ? ('UP +' + Core.formatClock(ms - ams)) : ('left ' + Core.formatClock(ams - ms)))
+            : (it.timer.running ? 'RUNNING' : 'PAUSED'),
+          up: up,
+          running: !!it.timer.running
+        });
+      }
+    }
+
+    if (rows.length === 0) {
+      ctx.fillStyle = '#c6e6d1';
+      ctx.font = '600 22px system-ui, -apple-system, sans-serif';
+      ctx.fillText('No active timers', 20, 120);
+      ctx.fillStyle = '#9bb8a6';
+      ctx.font = '500 18px system-ui, -apple-system, sans-serif';
+      ctx.fillText('Start any timer to monitor here', 20, 155);
+      return;
+    }
+
+    var maxRows = Math.min(4, rows.length);
+    for (var r = 0; r < maxRows; r++) {
+      var y = 86 + r * 46;
+      var row = rows[r];
+      ctx.fillStyle = row.up ? '#ffd7d5' : '#ffffff';
+      ctx.font = '600 20px system-ui, -apple-system, sans-serif';
+      ctx.fillText(row.title.slice(0, 18), 18, y);
+
+      ctx.fillStyle = row.up ? '#ff9b96' : (row.running ? '#86efac' : '#cbd5e1');
+      ctx.font = 'bold 21px system-ui, -apple-system, sans-serif';
+      ctx.fillText(row.clock, 240, y);
+
+      ctx.fillStyle = row.up ? '#ffffff' : '#fcd34d';
+      ctx.font = 'bold 19px system-ui, -apple-system, sans-serif';
+      ctx.fillText(row.right, 322, y);
+    }
+  }
+
+  function cleanupVideoPip() {
+    if (videoPipStream) {
+      try {
+        videoPipStream.getTracks().forEach(function (t) { t.stop(); });
+      } catch (e) {}
+      videoPipStream = null;
+    }
+    if (videoPipVideo && videoPipVideo.parentNode) {
+      videoPipVideo.parentNode.removeChild(videoPipVideo);
+    }
+    videoPipVideo = null;
+    videoPipCanvas = null;
+  }
+
+  async function openVideoPip() {
+    if (!supportsVideoPip()) return false;
+    if (isVideoPipOpen()) {
+      toast('Floating timer already open');
+      return true;
+    }
+    cleanupVideoPip();
+    try {
+      var canvas = document.createElement('canvas');
+      canvas.width = 480;
+      canvas.height = 270;
+      videoPipCanvas = canvas;
+      drawVideoPipFrame(Date.now());
+
+      var stream = canvas.captureStream(2);
+      videoPipStream = stream;
+
+      var vid = document.createElement('video');
+      vid.muted = true;
+      vid.playsInline = true;
+      vid.autoplay = true;
+      vid.srcObject = stream;
+      vid.style.cssText = 'position:fixed;left:-9999px;top:0;width:2px;height:2px;opacity:0.001;pointer-events:none;';
+      document.body.appendChild(vid);
+      videoPipVideo = vid;
+
+      vid.addEventListener('leavepictureinpicture', function () {
+        cleanupVideoPip();
+        ensureTickLoop();
+      });
+
+      await vid.play();
+      await vid.requestPictureInPicture();
+      ensureTickLoop();
+      toast('Floating timer active — alarms will ring even while using other apps');
+      return true;
+    } catch (err) {
+      cleanupVideoPip();
+      toast('Could not open floating timer: ' + (err && err.message ? err.message : 'blocked'), true);
+      return false;
+    }
   }
 
   function renderPipBubble(snap) {
@@ -1291,6 +1640,8 @@
         }
         var now = Date.now();
         updateLiveElements(now);
+        updateAlarmBanner(now);
+        if (isVideoPipOpen()) drawVideoPipFrame(now);
         if (anyTimerRunning()) {
           checkBlockChanges(now);
           checkAlerts(now);
@@ -1508,6 +1859,8 @@
     if (activeSheetSessionId || activeStationSheet) {
       renderSheet();
     }
+    updateAlarmBanner(Date.now());
+    if (isVideoPipOpen()) drawVideoPipFrame(Date.now());
     syncBubble();
   }
 
@@ -1668,8 +2021,12 @@
     html += '<section class="quick-wrap">';
     html += '<div class="quick-head">';
     html += '<span class="quick-title">Quick add</span>';
+    html += '<div class="quick-head-actions">';
+    if (!isNative() && (hasDocPipSupport() || supportsVideoPip()) && anyTimerRunning()) {
+      html += '<button class="btn btn-xs btn-soft" data-act="bubble-popout" type="button">' + (isPipOpen() ? 'Floating active' : 'Float over apps') + '</button>';
+    }
     html += '<button class="quick-toggle-btn" data-act="toggle-quick" type="button">' + (quickOpen ? 'Hide \u25b4' : 'Show \u25be') + '</button>';
-    html += '</div>';
+    html += '</div></div>';
     if (quickOpen) {
       html += '<div class="quick-grid">';
       for (var q = 0; q < state.settings.stations.length; q++) {
@@ -2847,11 +3204,14 @@
       html += '<div class="muted-note">Current alert sound: <strong>' + esc(stg.alertSound.title || 'Default') + '</strong></div>';
       html += '<div class="chip-row">';
       html += '<button class="btn btn-sm btn-primary" type="button" data-act="allow-notif">Allow notifications &amp; exact alarms</button>';
+      if (plugins.FloatingBubble && typeof plugins.FloatingBubble.requestBatteryExemption === 'function') {
+        html += '<button class="btn btn-sm" type="button" data-act="battery-exemption">Allow unrestricted battery</button>';
+      }
       html += '<button class="btn btn-sm" type="button" data-act="test-alert-10">Test alert (10 s)</button>';
       html += '<button class="btn btn-sm" type="button" data-act="pick-ringtone">Choose alert sound</button>';
       html += '<button class="btn btn-sm" type="button" data-act="default-ringtone">Use default</button>';
       html += '</div>';
-      html += '<div class="muted-note">Set this app\'s battery usage to <strong>Unrestricted</strong> in Android Settings so alarms ring on time when locked.</div>';
+      html += '<div class="muted-note">Set this app\'s battery usage to <strong>Unrestricted</strong> in Android Settings so alarms ring continuously when locked or in other apps.</div>';
     } else {
       var webPerm = typeof Notification !== 'undefined' ? Notification.permission : 'unsupported';
       var permLabel = webPerm === 'granted' ? 'Allowed' : (webPerm === 'denied' ? 'Blocked in browser settings' : (webPerm === 'default' ? 'Not enabled yet' : 'Not supported in this browser'));
@@ -2882,10 +3242,13 @@
     html += '<label class="toggle-row"><span>Show bubble when outside app</span><input type="checkbox" data-set="floatingBubble"' + (stg.floatingBubble ? ' checked' : '') + ' /></label>';
     if (plugins.FloatingBubble) {
       html += '<button class="btn btn-sm btn-primary" type="button" data-act="bubble-perm">Allow "Display over other apps"</button>';
-      html += '<div class="muted-note">Hidden while inside the app. Grant Display over other apps so the + button appears automatically when you leave the app.</div>';
+      html += '<div class="muted-note">Hidden while inside the app. Grant Display over other apps so the + button and active timer alarm appear automatically over TikTok and other apps.</div>';
     } else if (hasDocPipSupport()) {
       html += '<button class="btn btn-sm btn-primary" type="button" data-act="bubble-popout">Float outside app</button>';
       html += '<div class="muted-note">Opens an always-on-top Quick Add window outside the app without showing any button over your home screen.</div>';
+    } else if (supportsVideoPip()) {
+      html += '<button class="btn btn-sm btn-primary" type="button" data-act="bubble-popout">Float live timer over apps</button>';
+      html += '<div class="muted-note">Opens a small floating countdown window over TikTok and other apps (without pausing their sound) so Chrome keeps the alarm active and rings right on time.</div>';
     } else {
       html += '<div class="muted-note">Website browsers and TWA wrapper APKs cannot draw over other apps. Build and install the native Capacitor APK (from <code>apk/</code> or GitHub Actions) to get <code>SYSTEM_ALERT_WINDOW</code> and the floating bubble over TikTok and other apps.</div>';
     }
@@ -3745,6 +4108,8 @@
           } else {
             toast('Notification permission dismissed');
           }
+        } else if (act === 'stop-all-alarms') {
+          stopAllAlarms();
         } else if (act === 'test-web-alert-5') {
           unlockAudio();
           await ensureWebNotifPermission(true);
@@ -3762,12 +4127,15 @@
           testWebTimer = setTimeout(function () {
             testWebTimer = null;
             pendingTestAlert = null;
+            alarmLoopTestUntil = Date.now() + 18000;
             playAlertSound();
             if (navigator.vibrate) {
-              try { navigator.vibrate([300, 150, 300, 150, 300]); } catch (e) {}
+              try { navigator.vibrate([350, 150, 350, 150, 350]); } catch (e) {}
             }
-            toast('Test alarm ringing');
+            toast('Test alarm ringing — tap Stop alarm to silence');
             showWebAlarmNotification('PlusZone Test Alert', 'Background alarm check (5 s)', 'test-5s', '', '');
+            ensureAlarmAudioLoop();
+            updateAlarmBanner(Date.now());
             ensureBgAlertRunner();
           }, 5000);
           toast('Test alert scheduled in 5 seconds — you can switch apps now');
@@ -3786,6 +4154,11 @@
                 await plg.LocalNotifications.changeExactNotificationSetting();
               }
             }
+          }
+        } else if (act === 'battery-exemption') {
+          var plgBat = getPlugins();
+          if (plgBat.FloatingBubble && typeof plgBat.FloatingBubble.requestBatteryExemption === 'function') {
+            await plgBat.FloatingBubble.requestBatteryExemption();
           }
         } else if (act === 'test-alert-10') {
           var plg2 = getPlugins();
@@ -3844,7 +4217,11 @@
             await syncBubble();
           }
         } else if (act === 'bubble-popout') {
-          await openBubblePip();
+          if (hasDocPipSupport()) {
+            await openBubblePip();
+          } else if (supportsVideoPip()) {
+            await openVideoPip();
+          }
         } else if (act === 'save-customer') {
           var cleanNewCust = String(newCustInputs.name || '').trim();
           if (!cleanNewCust) throw new Error('Enter customer name');
@@ -4405,6 +4782,15 @@
         handleActionClick(primaryBtn);
       }
     });
+
+    // Global urgent alarm banner stop button
+    var alarmBanner = document.getElementById('alarmBanner');
+    if (alarmBanner) {
+      alarmBanner.addEventListener('click', function (e) {
+        var btn = e.target.closest('[data-act="stop-all-alarms"]');
+        if (btn) handleActionClick(btn);
+      });
+    }
 
     // Unlock Web Audio on first user interaction without grabbing external media focus
     document.addEventListener('pointerdown', unlockAudio, { capture: true, passive: true });

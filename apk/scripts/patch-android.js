@@ -20,6 +20,9 @@ let manifest = fs.readFileSync(manifestPath, 'utf8');
 const perms = [
   'android.permission.SCHEDULE_EXACT_ALARM',
   'android.permission.USE_EXACT_ALARM',
+  'android.permission.WAKE_LOCK',
+  'android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS',
+  'android.permission.USE_FULL_SCREEN_INTENT',
   'android.permission.VIBRATE',
   'android.permission.POST_NOTIFICATIONS'
 ];
@@ -40,10 +43,17 @@ for (const perm of perms) {
   }
 }
 
+if (!manifest.includes('AlarmReceiver')) {
+  manifest = manifest.replace(
+    '</application>',
+    `        <receiver\n            android:name=".AlarmReceiver"\n            android:enabled="true"\n            android:exported="false" />\n    </application>`
+  );
+}
+
 if (!noBubble && !manifest.includes('FloatingBubbleService')) {
   manifest = manifest.replace(
     '</application>',
-    `        <service\n            android:name=".FloatingBubbleService"\n            android:enabled="true"\n            android:exported="false"\n            android:foregroundServiceType="specialUse">\n            <property\n                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"\n                android:value="Floating game counter overlay over other apps" />\n        </service>\n    </application>`
+    `        <service\n            android:name=".FloatingBubbleService"\n            android:enabled="true"\n            android:exported="false"\n            android:foregroundServiceType="specialUse">\n            <property\n                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"\n                android:value="Floating game counter overlay and background timer alarm" />\n        </service>\n    </application>`
   );
 }
 if (!manifest.includes('android:launchMode=')) {
@@ -64,6 +74,8 @@ if (noBubble) {
 }
 fs.writeFileSync(path.join(javaPkgDir, 'MainActivity.java'), mainActivity, 'utf8');
 fs.copyFileSync(path.join(nativeDir, 'RingtonePlugin.java'), path.join(javaPkgDir, 'RingtonePlugin.java'));
+fs.copyFileSync(path.join(nativeDir, 'AlarmScheduler.java'), path.join(javaPkgDir, 'AlarmScheduler.java'));
+fs.copyFileSync(path.join(nativeDir, 'AlarmReceiver.java'), path.join(javaPkgDir, 'AlarmReceiver.java'));
 
 if (!noBubble) {
   fs.copyFileSync(path.join(nativeDir, 'BubbleController.java'), path.join(javaPkgDir, 'BubbleController.java'));
