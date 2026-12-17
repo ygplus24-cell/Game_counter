@@ -19,7 +19,7 @@ check(() => {
   assert.strictEqual(def.currency, 'ETB');
   assert.strictEqual(def.interval, 10);
   assert.strictEqual(def.floatingBubble, true);
-  assert.strictEqual(def.layout, 6);
+  assert.strictEqual(def.layout, 7);
   assert.deepStrictEqual(def.stations.map(s => s.id), ['ps5-1', 'ps5-2', 'ps4-1', 'ps4-2', 'ps4-3', 'vr']);
   assert.strictEqual(def.stations[5].loserPays, false);
   assert.strictEqual(def.stations[0].loserPays, false);
@@ -30,10 +30,10 @@ check(() => {
     assert.ok(fc);
     assert.strictEqual(fc.billing, 'both');
   }
-  assert.strictEqual(def.erp.enabled, true);
-  assert.strictEqual(def.erp.projectId, 'gen-lang-client-0153646909');
-  assert.strictEqual(def.erp.apiKey, 'AIzaSyCxEIQmh5Ym5R3X3bt8ZRp0YlaNvO3cT94');
-  assert.strictEqual(def.erp.databaseId, 'ai-studio-pluszonefinancee-81b56110-6dcb-4d53-93e5-bd5cf918283');
+  assert.strictEqual(def.erp.enabled, false);
+  assert.strictEqual(def.erp.projectId, '');
+  assert.strictEqual(def.erp.apiKey, '');
+  assert.strictEqual(def.erp.databaseId, '');
   assert.strictEqual(def.erp.collection, 'erp_state');
   assert.strictEqual(def.erp.docId, 'main');
   assert.strictEqual(def.erp.category, 'Game Revenue');
@@ -47,17 +47,30 @@ check(() => {
     assert.strictEqual(m.business, 'PlusZone');
     assert.strictEqual(m.interval, 10);
     assert.strictEqual(m.stations.length, 6);
-    assert.strictEqual(m.layout, 6);
+    assert.strictEqual(m.layout, 7);
   }
-  // Migration from old layout without custom ERP fills in Plus Game Zone ERP
-  const mLegacyEmpty = Core.mergeSettings({ layout: 5, erp: { enabled: false, projectId: '', databaseId: '(default)', category: 'Daily Income' } });
-  assert.strictEqual(mLegacyEmpty.erp.enabled, true);
-  assert.strictEqual(mLegacyEmpty.erp.projectId, 'gen-lang-client-0153646909');
-  assert.strictEqual(mLegacyEmpty.erp.databaseId, 'ai-studio-pluszonefinancee-81b56110-6dcb-4d53-93e5-bd5cf918283');
-  assert.strictEqual(mLegacyEmpty.erp.category, 'Game Revenue');
-  assert.strictEqual(mLegacyEmpty.erp.branch, 'Main Branch');
+  // Migration from old layout clears disconnected Plus Game Zone Firebase project
+  const mLegacyFirebase = Core.mergeSettings({
+    layout: 6,
+    erp: {
+      enabled: true,
+      projectId: 'gen-lang-client-0153646909',
+      apiKey: 'AIzaSyCxEIQmh5Ym5R3X3bt8ZRp0YlaNvO3cT94',
+      databaseId: 'ai-studio-pluszonefinancee-81b56110-6dcb-4d53-93e5-bd5cf918283',
+      wallets: [{ id: 'w1', name: 'Cash', type: 'CASH' }],
+      category: 'Daily Income'
+    }
+  });
+  assert.strictEqual(mLegacyFirebase.layout, 7);
+  assert.strictEqual(mLegacyFirebase.erp.enabled, false);
+  assert.strictEqual(mLegacyFirebase.erp.projectId, '');
+  assert.strictEqual(mLegacyFirebase.erp.apiKey, '');
+  assert.strictEqual(mLegacyFirebase.erp.databaseId, '');
+  assert.deepStrictEqual(mLegacyFirebase.erp.wallets, []);
+  assert.strictEqual(mLegacyFirebase.erp.category, 'Game Revenue');
+  assert.strictEqual(mLegacyFirebase.erp.branch, 'Main Branch');
 
-  // Migration from old layout + valid custom ERP overrides
+  // Migration from old layout + valid custom ERP disconnects sync on upgrade while keeping custom projectId
   const m2 = Core.mergeSettings({
     layout: 2,
     business: '  MyShop  ',
@@ -66,13 +79,13 @@ check(() => {
     extraAmounts: [10, -5, 20, 30, 40, 50, 60, 70, 80, 90],
     erp: { enabled: true, projectId: 'proj-1', collection: 123 }
   });
-  assert.strictEqual(m2.layout, 6);
+  assert.strictEqual(m2.layout, 7);
   assert.strictEqual(m2.business, 'MyShop');
   assert.strictEqual(m2.interval, 15);
   assert.strictEqual(m2.carMode, 'time');
   assert.strictEqual(m2.extraAmounts.length, 8);
   assert.strictEqual(m2.floatingBubble, true);
-  assert.strictEqual(m2.erp.enabled, true);
+  assert.strictEqual(m2.erp.enabled, false);
   assert.strictEqual(m2.erp.projectId, 'proj-1');
   assert.strictEqual(m2.erp.collection, 'erp_state');
 });

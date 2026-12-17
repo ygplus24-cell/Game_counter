@@ -3279,6 +3279,9 @@
     html += '<div class="chip-row">';
     html += '<button class="btn btn-sm btn-soft" type="button" data-act="erp-test">Test connection</button>';
     html += '<button class="btn btn-sm btn-primary" type="button" data-act="erp-send-all">Send now</button>';
+    if (erp.enabled || erp.projectId || erp.apiKey || erp.databaseId) {
+      html += '<button class="btn btn-sm" type="button" data-act="erp-disconnect">Disconnect Firebase</button>';
+    }
     html += '</div>';
     if (erpStatus.msg) {
       html += '<div class="warn-box">' + esc(erpStatus.msg) + '</div>';
@@ -4058,10 +4061,28 @@
         } else if (act === 'erp-send-one') {
           await syncErpSessions(el.getAttribute('data-sid'));
         } else if (act === 'erp-test') {
+          if (!state.settings.erp.enabled) throw new Error('Firebase ERP is disconnected. Turn on Enable ERP sync first.');
           toast('Testing ERP connection...');
           await refreshErpWallets(false);
         } else if (act === 'erp-send-all') {
+          if (!state.settings.erp.enabled) throw new Error('Firebase ERP is disconnected. Turn on Enable ERP sync first.');
           await syncErpSessions(null);
+        } else if (act === 'erp-disconnect') {
+          state.settings.erp.enabled = false;
+          state.settings.erp.projectId = '';
+          state.settings.erp.apiKey = '';
+          state.settings.erp.databaseId = '';
+          state.settings.erp.appId = '';
+          state.settings.erp.authDomain = '';
+          state.settings.erp.storageBucket = '';
+          state.settings.erp.messagingSenderId = '';
+          state.settings.erp.configUrl = '';
+          state.settings.erp.walletId = '';
+          state.settings.erp.wallets = [];
+          erpStatus = { state: 'idle', msg: '' };
+          await DB.putSettings(state.settings);
+          updateHeaderPills();
+          toast('Firebase ERP disconnected');
         } else if (act === 'export-backup') {
           var bk = Core.exportBackup(state, now);
           var blob = new Blob([JSON.stringify(bk, null, 2)], { type: 'application/json' });
@@ -4366,6 +4387,9 @@
         } else if (erpKey) {
           if (erpKey === 'enabled' || erpKey === 'auto') {
             state.settings.erp[erpKey] = !!el.checked;
+            if (erpKey === 'enabled' && !el.checked) {
+              erpStatus = { state: 'idle', msg: '' };
+            }
           } else {
             state.settings.erp[erpKey] = el.value.trim();
           }

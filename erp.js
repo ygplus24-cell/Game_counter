@@ -156,7 +156,7 @@
     }
   }
 
-  var DEFAULT_DATABASE_ID = 'ai-studio-pluszonefinancee-81b56110-6dcb-4d53-93e5-bd5cf918283';
+  var DEFAULT_DATABASE_ID = '(default)';
 
   function baseDocRoot(cfg) {
     var projectId = encodeURIComponent(String(cfg.projectId).trim());

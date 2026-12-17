@@ -7,7 +7,7 @@
 }(typeof self !== 'undefined' ? self : (typeof globalThis !== 'undefined' ? globalThis : this), function () {
   'use strict';
 
-  var SETTINGS_LAYOUT = 6;
+  var SETTINGS_LAYOUT = 7;
 
   function round2(n) {
     var v = Math.round(Number(n) * 100) / 100;
@@ -98,18 +98,18 @@
       alertSound: { uri: '', title: '' },
       layout: SETTINGS_LAYOUT,
       erp: {
-        enabled: true,
+        enabled: false,
         auto: true,
-        projectId: 'gen-lang-client-0153646909',
-        apiKey: 'AIzaSyCxEIQmh5Ym5R3X3bt8ZRp0YlaNvO3cT94',
-        databaseId: 'ai-studio-pluszonefinancee-81b56110-6dcb-4d53-93e5-bd5cf918283',
+        projectId: '',
+        apiKey: '',
+        databaseId: '',
         collection: 'erp_state',
         docId: 'main',
-        appId: '1:595590509037:web:f525e6b8a2337f3d1177e4',
-        authDomain: 'gen-lang-client-0153646909.firebaseapp.com',
-        storageBucket: 'gen-lang-client-0153646909.firebasestorage.app',
-        messagingSenderId: '595590509037',
-        configUrl: 'https://ais-pre-nqwcqmker5nm46aj573rhx-590474478740.europe-west1.run.app/api/firebase-config',
+        appId: '',
+        authDomain: '',
+        storageBucket: '',
+        messagingSenderId: '',
+        configUrl: '',
         walletId: '',
         wallets: [],
         category: 'Game Revenue',
@@ -360,25 +360,23 @@
       if (typeof saved.floatingBubble !== 'boolean') out.floatingBubble = true;
       if (!out.alertSound) out.alertSound = { uri: '', title: '' };
     }
-    if (savedLayout < 6) {
+    if (savedLayout < 7) {
       var defErp = defaultSettings().erp;
-      var savedProj = saved.erp && typeof saved.erp.projectId === 'string' ? saved.erp.projectId.trim() : '';
-      if (!savedProj) {
-        out.erp.enabled = true;
-        out.erp.auto = true;
-        out.erp.projectId = defErp.projectId;
-        out.erp.apiKey = defErp.apiKey;
-        out.erp.databaseId = defErp.databaseId;
-        out.erp.collection = defErp.collection;
-        out.erp.docId = defErp.docId;
-        out.erp.appId = defErp.appId;
-        out.erp.authDomain = defErp.authDomain;
-        out.erp.storageBucket = defErp.storageBucket;
-        out.erp.messagingSenderId = defErp.messagingSenderId;
-        out.erp.configUrl = defErp.configUrl;
-        if (!out.erp.category || out.erp.category === 'Daily Income') out.erp.category = defErp.category;
-        if (!out.erp.branch) out.erp.branch = defErp.branch;
+      out.erp.enabled = false;
+      if (!out.erp.projectId || out.erp.projectId === 'gen-lang-client-0153646909' || out.erp.databaseId === 'ai-studio-pluszonefinancee-81b56110-6dcb-4d53-93e5-bd5cf918283') {
+        out.erp.projectId = '';
+        out.erp.apiKey = '';
+        out.erp.databaseId = '';
+        out.erp.appId = '';
+        out.erp.authDomain = '';
+        out.erp.storageBucket = '';
+        out.erp.messagingSenderId = '';
+        out.erp.configUrl = '';
+        out.erp.walletId = '';
+        out.erp.wallets = [];
       }
+      if (!out.erp.category || out.erp.category === 'Daily Income') out.erp.category = defErp.category;
+      if (!out.erp.branch) out.erp.branch = defErp.branch;
     }
     out.layout = SETTINGS_LAYOUT;
     return out;
