@@ -289,7 +289,7 @@ public class FloatingBubbleService extends Service {
                         NotificationManager.IMPORTANCE_LOW
                 );
                 ch.setShowBadge(false);
-                ch.enableSound(false);
+                ch.setSound(null, null);
                 ch.enableVibration(false);
                 nm.createNotificationChannel(ch);
             }
